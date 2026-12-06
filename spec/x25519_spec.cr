@@ -37,6 +37,22 @@ describe Age::X25519 do
         end
       end
     end
+
+    # Gated: a debug build needs minutes for a million scalar multiplications.
+    it "matches RFC 7748 section 5.2 after 1,000,000 iterations" do
+      skip "set AGE_SLOW_TESTS=1" unless ENV["AGE_SLOW_TESTS"]?
+
+      k = hex("0900000000000000000000000000000000000000000000000000000000000000")
+      u = k.dup
+
+      1_000_000.times do
+        next_k = Age::X25519.scalarmult(k, u)
+        u = k
+        k = next_k
+      end
+
+      assert_equal "7c3911e0ab2586fd864497297e575e6f3bc601c0883c30df5f4dd2d24f665424", k.hexstring
+    end
   end
 
   describe ".public_from_private" do
@@ -50,6 +66,42 @@ describe Age::X25519 do
       public_key = Age::X25519.public_from_private(
         hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"))
       assert_equal "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", public_key.hexstring
+    end
+  end
+
+  describe ".montgomery_from_ed25519" do
+    it "maps the Ed25519 base point to the X25519 base point" do
+      converted = Age::X25519.montgomery_from_ed25519(
+        hex("58" + ("66" * 31)))
+      assert_equal Age::X25519::BASE.hexstring, converted.hexstring
+      assert_equal "0900000000000000000000000000000000000000000000000000000000000000", converted.hexstring
+    end
+
+    it "ignores the sign bit of x in the top byte" do
+      unsigned = Age::X25519.montgomery_from_ed25519(hex("58" + ("66" * 30) + "66"))
+      signed = Age::X25519.montgomery_from_ed25519(hex("58" + ("66" * 30) + "e6"))
+      assert_equal unsigned.hexstring, signed.hexstring
+    end
+
+    it "rejects a y that is not canonical" do
+      # p = 2^255 - 19 and 2^255 - 1 both reduce instead of round tripping.
+      assert_raises(Age::Error) do
+        Age::X25519.montgomery_from_ed25519(hex("ed" + ("ff" * 30) + "7f"))
+      end
+      assert_raises(Age::Error) do
+        Age::X25519.montgomery_from_ed25519(hex("ff" + ("ff" * 31)))
+      end
+    end
+
+    it "rejects the degenerate y = 1 point" do
+      assert_raises(Age::Error) do
+        Age::X25519.montgomery_from_ed25519(hex("01" + ("00" * 30) + "00"))
+      end
+    end
+
+    it "rejects an input that is not 32 bytes" do
+      assert_raises(Age::Error) { Age::X25519.montgomery_from_ed25519(Bytes.new(31)) }
+      assert_raises(Age::Error) { Age::X25519.montgomery_from_ed25519(Bytes.new(33)) }
     end
   end
 

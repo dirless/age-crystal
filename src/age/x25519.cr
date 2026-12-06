@@ -7,6 +7,8 @@
 # the timing and allocation pattern of its multiplications and mod reductions;
 # that is why this file does its own limb arithmetic.
 
+require "./secure"
+
 module Age
   module X25519
     # 2^51 - 1: keeps a limb below the radix.
@@ -30,6 +32,11 @@ module Age
       b[0] = 9_u8
       b
     end
+
+    # Field elements 1 and 0 as limb tuples, shared instead of repeated as
+    # literals.
+    private ONE  = StaticArray[1_u64, 0_u64, 0_u64, 0_u64, 0_u64]
+    private ZERO = StaticArray[0_u64, 0_u64, 0_u64, 0_u64, 0_u64]
 
     # Load 8 little-endian bytes at offset without assuming alignment.
     private def self.load64(s : Bytes, offset : Int32) : UInt64
@@ -258,24 +265,27 @@ module Age
       }
     end
 
-    # Clamp the scalar per RFC 7748 section 5.
-    private def self.clamp(k : Bytes) : Bytes
-      z = k.dup
-      z[0] &= 248_u8
-      z[31] &= 127_u8
-      z[31] |= 64_u8
-      z
+    # Clamp the scalar per RFC 7748 section 5 into a caller-provided buffer, so
+    # the copy that gets mutated never has to be allocated.
+    private def self.clamp(k : Bytes, dst : Bytes) : Nil
+      # k[0, 32] bounds-checks the scalar and drops any bytes past the 32 the
+      # ladder reads, the same way the previous dup-then-slice did.
+      k[0, 32].copy_to(dst)
+      dst[0] &= 248_u8
+      dst[31] &= 127_u8
+      dst[31] |= 64_u8
     end
 
     # Montgomery ladder scalar multiplication (RFC 7748 section 5): 255 bits,
     # most significant first, with the conditional swap folded into the loop.
     def self.scalarmult(k_bytes : Bytes, u_bytes : Bytes) : Bytes
-      k = clamp(k_bytes)
+      k = StaticArray(UInt8, 32).new(0_u8)
+      clamp(k_bytes, k.to_slice)
       x1 = fe_frombytes(u_bytes)
-      x2 = StaticArray[1_u64, 0_u64, 0_u64, 0_u64, 0_u64]
-      z2 = StaticArray[0_u64, 0_u64, 0_u64, 0_u64, 0_u64]
+      x2 = ONE
+      z2 = ZERO
       x3 = x1
-      z3 = StaticArray[1_u64, 0_u64, 0_u64, 0_u64, 0_u64]
+      z3 = ONE
       swap = 0_u64
 
       254.downto(0) do |t|
@@ -303,7 +313,11 @@ module Age
       x2, x3 = fe_cswap(x2, x3, swap)
       z2, z3 = fe_cswap(z2, z3, swap)
 
-      fe_tobytes(fe_mul(x2, fe_invert(z2)))
+      result = fe_tobytes(fe_mul(x2, fe_invert(z2)))
+      # The clamped scalar is a private key in the clear; drop it before this
+      # frame is reused. Nothing reads it after the ladder finishes.
+      Secure.zeroize(k.to_slice)
+      result
     end
 
     def self.generate_keypair : {Bytes, Bytes}
@@ -313,6 +327,38 @@ module Age
 
     def self.public_from_private(private_key : Bytes) : Bytes
       scalarmult(private_key, BASE)
+    end
+
+    # Converts a 32-byte Ed25519 public key (compressed y, little endian, with the
+    # sign of x in the top bit) to its X25519 counterpart on the same curve:
+    # u = (1 + y) / (1 - y) mod p.
+    #
+    # A recipient public key is public, so this is not a secret-dependent path and
+    # does not need to be constant time. It stays branch-light anyway because the
+    # field arithmetic is, and there is no reason to make an exception.
+    def self.montgomery_from_ed25519(y_bytes : Bytes) : Bytes
+      raise Age::Error.new("Invalid Ed25519 public key: expected 32 bytes") unless y_bytes.size == 32
+
+      y = StaticArray(UInt8, 32).new(0_u8)
+      y_bytes.copy_to(y.to_slice)
+      y[31] &= 0x7f_u8
+
+      y_fe = fe_frombytes(y.to_slice)
+      reduced = fe_tobytes(y_fe)
+
+      # The limb round trip is the identity only below p, so any difference means
+      # y >= p. reduced also holds the canonical encoding the next check needs.
+      mismatch = 0_u8
+      32.times { |i| mismatch |= reduced[i] ^ y[i] }
+      raise Age::Error.new("Invalid Ed25519 public key: y out of range") unless mismatch == 0
+
+      # y is canonical here, so 1 - y is zero exactly when y is 1, which is the
+      # one input where the map to Montgomery form is undefined.
+      degenerate = 1_u8 ^ reduced[0]
+      31.times { |i| degenerate |= reduced[i + 1] }
+      raise Age::Error.new("Invalid Ed25519 public key: degenerate point") if degenerate == 0
+
+      fe_tobytes(fe_mul(fe_add(ONE, y_fe), fe_invert(fe_sub(ONE, y_fe))))
     end
 
     def self.shared_secret(private_key : Bytes, peer_public_key : Bytes) : Bytes

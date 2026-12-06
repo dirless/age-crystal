@@ -1,3 +1,5 @@
+require "./secure"
+
 module Age
   # STREAM construction as used by the age encryption format.
   # Splits plaintext into 64 KiB chunks, each encrypted with ChaCha20-Poly1305.
@@ -34,25 +36,30 @@ module Age
       counter = 0_i64
       filled = 0
 
-      loop do
-        filled += read_up_to(input, plain[filled, plain.size - filled])
-        if filled > CHUNK_SIZE
-          size = CHUNK_SIZE
-          last = false
-        else
-          size = filled
-          last = true
+      begin
+        loop do
+          filled += read_up_to(input, plain[filled, plain.size - filled])
+          if filled > CHUNK_SIZE
+            size = CHUNK_SIZE
+            last = false
+          else
+            size = filled
+            last = true
+          end
+
+          write_chunk_nonce(chunk_nonce, counter, last)
+          ChaCha20Poly1305.encrypt(stream_key, chunk_nonce, plain[0, size], sealed[0, size + ChaCha20Poly1305::TAG_SIZE])
+          output.write(sealed[0, size + ChaCha20Poly1305::TAG_SIZE])
+          counter &+= 1
+          break if last
+
+          # Carry the lookahead byte into the next chunk after sealing this one.
+          plain[0] = plain[CHUNK_SIZE]
+          filled = 1
         end
-
-        write_chunk_nonce(chunk_nonce, counter, last)
-        ChaCha20Poly1305.encrypt(stream_key, chunk_nonce, plain[0, size], sealed[0, size + ChaCha20Poly1305::TAG_SIZE])
-        output.write(sealed[0, size + ChaCha20Poly1305::TAG_SIZE])
-        counter &+= 1
-        break if last
-
-        # Carry the lookahead byte into the next chunk after sealing this one.
-        plain[0] = plain[CHUNK_SIZE]
-        filled = 1
+      ensure
+        # sealed only ever holds ciphertext; plain holds the caller's plaintext.
+        Secure.zeroize(stream_key, plain)
       end
     end
 
@@ -74,33 +81,38 @@ module Age
       counter = 0_i64
       filled = 0
 
-      loop do
-        filled += read_up_to(input, sealed[filled, sealed.size - filled])
-        if filled > SEALED_CHUNK_SIZE
-          size = SEALED_CHUNK_SIZE
-          last = false
-        else
-          size = filled
-          last = true
+      begin
+        loop do
+          filled += read_up_to(input, sealed[filled, sealed.size - filled])
+          if filled > SEALED_CHUNK_SIZE
+            size = SEALED_CHUNK_SIZE
+            last = false
+          else
+            size = filled
+            last = true
+          end
+
+          plain_size = size - ChaCha20Poly1305::TAG_SIZE
+          raise Age::Error.new("Decryption failed: stream authentication error") if plain_size < 0
+
+          write_chunk_nonce(chunk_nonce, counter, last)
+          begin
+            ChaCha20Poly1305.decrypt(stream_key, chunk_nonce, sealed[0, size], plain[0, plain_size])
+          rescue Age::Error
+            raise Age::Error.new("Decryption failed: stream authentication error")
+          end
+
+          output.write(plain[0, plain_size])
+          counter &+= 1
+          break if last
+
+          # Carry the lookahead byte into the next chunk after opening this one.
+          sealed[0] = sealed[SEALED_CHUNK_SIZE]
+          filled = 1
         end
-
-        plain_size = size - ChaCha20Poly1305::TAG_SIZE
-        raise Age::Error.new("Decryption failed: stream authentication error") if plain_size < 0
-
-        write_chunk_nonce(chunk_nonce, counter, last)
-        begin
-          ChaCha20Poly1305.decrypt(stream_key, chunk_nonce, sealed[0, size], plain[0, plain_size])
-        rescue Age::Error
-          raise Age::Error.new("Decryption failed: stream authentication error")
-        end
-
-        output.write(plain[0, plain_size])
-        counter &+= 1
-        break if last
-
-        # Carry the lookahead byte into the next chunk after opening this one.
-        sealed[0] = sealed[SEALED_CHUNK_SIZE]
-        filled = 1
+      ensure
+        # plain can still hold output from a chunk that failed authentication.
+        Secure.zeroize(stream_key, plain)
       end
     end
 

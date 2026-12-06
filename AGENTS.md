@@ -6,13 +6,14 @@ Guidance for agents working in this repository.
 
 A pure Crystal implementation of the [age encryption format](https://age-encryption.org/v1). It is a **library shard, not a CLI**: there is no executable and no `main`. `Age.encrypt` / `Age.decrypt` take and return `Bytes`, and there are `IO` overloads that stream a whole file without buffering it.
 
-Every cryptographic primitive is hand-written in Crystal: SHA-256, HMAC-SHA256, HKDF, ChaCha20-Poly1305, X25519, Bech32. Stdlib use is limited to `base64`, `io`, and `Random::Secure`. The README claim of "no OpenSSL, no external C libraries" is a hard project goal: do not swap a primitive for `OpenSSL::Digest` / `Digest::SHA256` to simplify code, even though it would work. Keys and ciphertext must stay interoperable with the Go `age` CLI, which is what the primitives are tested against.
+Every cryptographic primitive is hand-written in Crystal: SHA-256, HMAC-SHA256, HKDF, ChaCha20-Poly1305, X25519, Bech32, scrypt, and the RSA modexp used by ssh-rsa. Stdlib use is limited to `base64`, `io`, and `Random::Secure`; there is no `BigInt` anywhere (libgmp is a C library). The README claim of "no OpenSSL, no external C libraries" is a hard project goal: do not swap a primitive for `OpenSSL::Digest` / `Digest::SHA256` to simplify code, even though it would work. Keys and ciphertext must stay interoperable with the Go `age` CLI, which is what the primitives are tested against.
 
 ## Commands
 
 ```sh
 shards install                      # installs dev dependencies ameba and minitest into lib/
-crystal spec                        # full suite (~2s, 136 tests, run by minitest)
+crystal spec                        # full suite (~7s, run by minitest)
+AGE_SLOW_TESTS=1 crystal spec       # adds the RFC 7748 1M vector and the default-work-factor passphrase fixture
 crystal build --release -o /tmp/age-bench bench/bench.cr && /tmp/age-bench   # hot-path latency
 crystal spec spec/interop_spec.cr   # single file
 crystal build --no-codegen src/age-crystal.cr   # fast type check, no binary
@@ -44,6 +45,12 @@ Two things to know about it: it inspects the working tree, not the staged snapsh
 | `src/age/age.cr` | Public API and the encrypt/decrypt orchestration. Requires all siblings in dependency order. |
 | `src/age/keys.cr` | `PublicKey`, `SecretKey`, `Keypair` structs (string wrappers). |
 | `src/age/format.cr` | age header serialisation/parsing, the header/body byte split, and `read_header(IO)` for streaming decrypt. |
+| `src/age/recipients.cr` | `Recipient` / `Identity` abstractions plus the X25519, scrypt and raw-stanza implementations. |
+| `src/age/armor.cr` | ASCII armor: `encode`, `detect`, streaming `Reader` and `Writer`. |
+| `src/age/ssh.cr` | ssh-ed25519 (Edwards to Montgomery conversion + tweaked ECDH) and ssh-rsa (OAEP) recipients, encryption only. |
+| `src/age/rsa.cr` | Pure Crystal RSAES-OAEP: SHA-256 MGF1 and UInt32-limb Montgomery modexp, no BigInt. |
+| `src/age/scrypt.cr` | RFC 7914 scrypt and the age passphrase key derivation. |
+| `src/age/secure.cr` | `Age::Secure.zeroize`, the best-effort secret wipe. |
 | `src/age/stream.cr` | STREAM chunking (64 KiB ChaCha20-Poly1305 chunks) over `IO`, with `Bytes` wrappers. |
 | `src/age/chacha20poly1305.cr` | RFC 8439 AEAD: ChaCha20, Poly1305, AEAD framing. |
 | `src/age/x25519.cr` | RFC 7748 Montgomery ladder over 5x51-bit limbs (branch free, heap free). |
@@ -51,33 +58,65 @@ Two things to know about it: it inspects the working tree, not the staged snapsh
 | `src/age/bech32.cr` | Bech32 for `age1...` and `AGE-SECRET-KEY-1...`. |
 | `src/age/constant_time.cr` | `Age::ConstantTime.eq`, the only constant-time comparison. |
 | `spec/age_spec.cr` | Round-trip, validation, key-handling, and streaming specs. |
+| `spec/recipients_spec.cr`, `spec/scrypt_spec.cr`, `spec/rsa_spec.cr`, `spec/ssh_spec.cr`, `spec/armor_spec.cr`, `spec/integration_spec.cr` | Recipient/identity, scrypt, RSA-OAEP, SSH, armor, and public-API integration specs. |
+| `spec/fuzz_spec.cr` | Randomized `Age.decrypt` corpus asserting only `Age::Error` escapes. |
 | `spec/x25519_spec.cr`, `spec/chacha20poly1305_spec.cr`, `spec/sha256_spec.cr`, `spec/bech32_spec.cr`, `spec/format_spec.cr`, `spec/stream_spec.cr` | Primitive conformance specs against published RFC, NIST, and BIP vectors. |
 | `spec/interop_spec.cr` + `spec/testdata/` | Recorded vectors from Go `age` v1.2.1, recorded vectors written by this shard, multi-recipient and ssh-stanza files, plus a live `age`-CLI check that skips when the binary is absent. |
 | `spec/support/minitest_helper.cr` | Requires `minitest/autorun` and the shard. Lives under `spec/support/` because ameba's `Lint/SpecFilename` only ignores that directory. |
 
 ## Encrypt / decrypt flow
 
-`Age.encrypt`:
+`Age.encrypt` (every overload funnels into `encrypt_unarmored`):
 
-1. Decode the recipient Bech32; require HRP `age` and a 32-byte key.
-2. `file_key` = 16 random bytes; generate an ephemeral X25519 keypair.
-3. `shared` = ECDH(ephemeral_priv, recipient_pub).
-4. `wrap_key` = HKDF-SHA256(shared, salt = ephemeral_pub || recipient_pub, info = `"age-encryption.org/v1/X25519"`, 32).
-5. Wrap `file_key` with ChaCha20-Poly1305 using an all-zero 12-byte nonce.
-6. Write `Format.write_header([X25519 stanza], file_key)` to the output, then `Stream.encrypt(file_key, input, output)`.
+1. Turn the arguments into an `Array(Recipient)` (`X25519Recipient`, `ScryptRecipient`, `SSH::Recipient`, or a caller-supplied `StanzaRecipient`). Reject an empty list, and reject an scrypt recipient mixed with any other recipient, because the age spec allows an scrypt stanza only as the sole stanza of a header.
+2. `file_key` = 16 random bytes.
+3. `stanzas = recipients.map(&.wrap(file_key))`. Each wrap is type-specific: the X25519 stanza is ECDH plus HKDF over salt `ephemeral || recipient` and an all-zero-nonce AEAD; the scrypt stanza is `scrypt(passphrase, "age-encryption.org/v1/scrypt" || salt, 2^logN, r = 8, p = 1, 32)` and the same AEAD; the ssh stanzas live in `ssh.cr`.
+4. Write `Format.write_header(stanzas, file_key)` to the output, then `Stream.encrypt(file_key, input, output)`.
+5. `Secure.zeroize(file_key)` in an `ensure`. Each wrap and unwrap wipes its own derived key material the same way.
 
-`Age.decrypt`: decode the identity, `Format.read_header(io)` (which hands the accumulated bytes to `parse_header`), loop over stanzas until an `X25519` one with exactly one argument unwraps to a 16-byte file key (per-stanza failures are swallowed and the loop continues), verify the header MAC, then `Stream.decrypt(file_key, input, output)`.
+With `armor: true` the output is wrapped in `Armor::Writer` before the header and payload are written, so base64 happens on the way out and the constant-memory property survives.
+
+`Age.decrypt` (every overload funnels into `decrypt(IO, IO, Identity)`):
+
+1. `Armor.detect(io)` returns the stream unchanged for binary input, and an `Armor::Reader` for armored input. Detection scans at most a bounded amount of leading text, and stops immediately at the `age-encryption.org/` version line so a binary payload is never buffered ahead of the decision.
+2. `Format.read_header(io)` parses the stanzas and the MAC; the bytes after the footer stay in `io` for the payload.
+3. `identity.unwrap(stanzas)` returns the 16-byte file key or nil. `X25519Identity` skips stanzas of other types and treats a structurally invalid X25519 stanza as a hard error, but swallows an AEAD failure (wrong recipient) so a later stanza can still match. `ScryptIdentity` enforces "scrypt is the only stanza", caps the work factor at `DEFAULT_MAX_LOG_N`, and lets the AEAD failure surface, which means a wrong passphrase.
+4. Verify the header MAC with `ConstantTime.eq`, then `Stream.decrypt(file_key, input, output)`. Nothing reaches the output before the MAC check, and the file key is wiped in an `ensure`.
 
 The `Bytes` entry points are thin wrappers over `IO::Memory` around the same streaming code, so there is one path to keep correct. When the caller already holds both halves of a key pair, pass the `Keypair` to `decrypt` and it skips deriving the public key, which is one X25519 scalar multiplication.
 
-Only single-recipient X25519 encryption exists: no scrypt/passphrase recipients, no SSH recipients, no plugin stanzas, no multi-recipient API. Decryption does tolerate extra stanzas. If you add an API, `src/age/age.cr` is the only place that needs to change; the primitives below it are format-agnostic.
+Adding a recipient type means adding a `Recipient`/`Identity` pair in `src/age/recipients.cr` or a sibling like `ssh.cr`; `src/age/age.cr` only deals in those abstractions.
 
 ## Format pitfalls (these are load-bearing)
 
 - The header MAC covers everything written up to and including `---` with no trailing space. `Format.write_header` prints `"---"`, computes the MAC, then prints `" "` + base64 MAC. `Format.parse_header` reconstructs the same bytes as `lines[0...i].map { "#{l}\n" }.join + "---"`. Commit 95a8f77 exists precisely because a trailing space broke Go interop; changing either side alone silently breaks decryption of every newly written file.
-- Stanza bodies are base64 in 48-byte (64-char) lines, and an extra blank line is mandatory when `body.size % 48 == 0`. `Format.split` therefore cannot be replaced with "first blank line ends the header" logic: it scans raw bytes for a line whose first 4 bytes are `"--- "`.
+- Stanza bodies are base64 in 48-byte (64-char) lines, and an extra blank line is mandatory when `body.size % 48 == 0`. `Format.split` therefore cannot be replaced with "first blank line ends the header" logic: it scans raw bytes for a line whose first 4 bytes are `"--- "`. It is now a public helper for callers that already hold the whole file; the library itself decrypts through `read_header(IO)`, so do not wire `split` back into the hot path.
 - Header parsing has three views: line-based on the String side (`#lines` inside `parse_header`), byte-based in `split`, and stream-based in `read_header`, which accumulates bytes up to the first line starting with `"--- "` (capped by `MAX_HEADER_SIZE`) and then calls `parse_header`. Keep the three consistent when touching `format.cr`; `spec/interop_spec.cr` is the regression test against real Go output.
 - `Format.b64_encode` emits unpadded base64 (`Base64.strict_encode(...).rstrip("=")`); `b64_decode` relies on `Base64.decode` accepting unpadded input and wraps `Base64::Error` as `Age::Error`.
+
+## Recipient pitfalls
+
+- The X25519 wrap key is HKDF-SHA256 over salt `ephemeral share || recipient`, and the identity recomputes it with its own public key in the second half. Both directions call `X25519Wrap.key` so they cannot drift; do not inline the derivation on one side only.
+- An scrypt stanza must be the only stanza in the header. `ScryptRecipient#scrypt?` lets the writer enforce that, and `ScryptIdentity#unwrap` rejects a shared header outright. Both checks are mandatory: password-based encryption has an implicit authentication expectation that mixing would break.
+- `ScryptIdentity` takes `log_n` from the stanza, which is attacker controlled. The `DEFAULT_MAX_LOG_N` cap is what stops a hostile header from requesting a multi-gigabyte scrypt run; do not remove it or make it unbounded.
+- Passphrase bytes are kept in one slice for the lifetime of the recipient or identity. Nothing normalises the passphrase (the age spec does not ask for NFC), so two visually identical strings with different UTF-8 bytes are different passphrases.
+- ssh-ed25519 stanzas are not plain X25519: the shared secret is multiplied again by a tweak derived from the ssh public key (`HKDF-SHA256(ikm = empty, salt = ssh wire key, info = "age-encryption.org/v1/ssh-ed25519")`), and the HKDF salt for the wrap key uses the converted Montgomery key, not the ssh wire key. The tag is `SHA256(ssh wire key)[0, 4]` in unpadded base64. Both details are load-bearing for `age` CLI interop.
+- The Ed25519 to X25519 conversion is `u = (1 + y) / (1 - y) mod p` over the compressed y coordinate with the sign bit masked. `X25519.montgomery_from_ed25519` does it with the ladder's own field arithmetic; use that rather than a second implementation.
+- ssh-rsa is encryption only and deprecated upstream, kept for compatibility. `Age::RSA` implements OAEP with SHA-256 and a UInt32-limb Montgomery modexp, because the project forbids `BigInt`/libgmp.
+- SSH decryption is not implemented: an ed25519 private key has to be hashed with SHA-512 (not implemented here) and the OpenSSH `openssh-key-v1` container parsed. `Age.decrypt` skips ssh stanzas, which is what `spec/testdata/ssh_test.age` exercises.
+- `StanzaRecipient` is a passthrough: it returns the stanza handed to it and ignores the file key beyond a size check. Never claim it wraps anything on the caller's behalf.
+
+## Armor pitfalls
+
+- Armor is RFC 7468 style PEM: `-----BEGIN AGE ENCRYPTED FILE-----`, base64 **with** `=` padding wrapped at 64 columns, `-----END AGE ENCRYPTED FILE-----`, unlike the unpadded base64 inside the header.
+- `Armor::Writer` buffers 48 input bytes, which is exactly one 64-character line, so a chunk boundary never needs mid-stream padding. `finish` (also called by `close`) flushes the trailing partial line and the END marker; closing does not close the caller's stream.
+- `Armor::Reader` decodes one body line at a time and never reads past the END line. It tolerates text pasted before the marker (bounded by `MAX_SKIPPED`) but rejects body lines wider than 64 characters.
+- `Armor.detect` must not buffer a binary age file: it stops as soon as it sees the `age-encryption.org/` version line. Without that early stop the 3 MB streaming specs fail with "too much leading text" and large binary payloads get read into memory before the format decision.
+
+## Zeroization
+
+- `Age::Secure.zeroize` overwrites buffers that held secrets (file key, wrap keys, ECDH secrets, scrypt's B buffer, OAEP blocks). Crystal has no volatile store, so this is best effort against the optimizer; it still matters because the GC neither moves nor compacts these slices.
+- Call it in an `ensure`, never only after the last use, or an exception path leaves the secret in place. Do not zeroize a slice that is still owned by a caller or by a struct field; wipe only locals the method created.
 
 ## STREAM pitfalls
 
@@ -101,8 +140,8 @@ Only single-recipient X25519 encryption exists: no scrypt/passphrase recipients,
 
 - Primitive modules expose `def self.` functions and keep helpers `private def self.`. Buffer-taking overloads (`encrypt(key, nonce, plaintext, dst)`) exist for the streaming path and must not allocate; the allocating forms are thin wrappers over them. Follow that shape when adding a primitive.
 - The one deliberate exception to the no-state rule is streaming state: `Age::SHA256::Context`, `Age::HMAC::Context`, and `Age::Poly1305::State` are classes holding a fixed-size buffer so a caller can feed data in pieces without copying it. They must stay allocation-free after construction, and the reusable ones (`SHA256::Context`, `HMAC::Context`) expose `#reset`.
-- X25519 uses five 51-bit limbs in `StaticArray(UInt64, 5)` with `UInt128` products, wrapping `&+`/`&*` operators, a ref10 inversion chain, and a mask-XOR conditional swap. The ladder allocates nothing (one 32-byte `clamp` copy per call) and takes about 50 us per scalar multiplication, roughly 11x faster than the `BigInt` version it replaced. Any change must keep `spec/x25519_spec.cr` green (RFC 7748 5.2, 1000 iterations, 6.1, low-order points) AND still decrypt `spec/testdata/go_test.age`: round-trip specs pass with symmetric bugs.
-- Do not reintroduce `BigInt` anywhere. Besides being an order of magnitude slower, its multiplication and modular reduction are data dependent, so the ladder would leak the scalar through timing.
+- X25519 uses five 51-bit limbs in `StaticArray(UInt64, 5)` with `UInt128` products, wrapping `&+`/`&*` operators, a ref10 inversion chain, and a mask-XOR conditional swap. The ladder allocates nothing (the clamped scalar lives in a `StaticArray`) and takes about 50 us per scalar multiplication, roughly 11x faster than the `BigInt` version it replaced. Any change must keep `spec/x25519_spec.cr` green (RFC 7748 5.2, 1000 iterations, 6.1, low-order points) AND still decrypt `spec/testdata/go_test.age`: round-trip specs pass with symmetric bugs.
+- Do not reintroduce `BigInt` anywhere. Besides being an order of magnitude slower, its multiplication and modular reduction are data dependent, so the ladder would leak the scalar through timing. It also links libgmp, which breaks the no-C-libraries goal; `src/age/rsa.cr` shows the limb-based alternative for the one place that genuinely needs a bignum.
 - `X25519.shared_secret` rejects an all-zero result (low-order point). Swallowing or retrying that error is a security bug.
 - Constant-time comparison lives in `Age::ConstantTime.eq` and nowhere else. Use it for every tag and MAC comparison, never `==` on secret-derived bytes.
 - Poly1305 keeps a 5x26-bit limb accumulator in a streaming state (`update`/`final`), reads full 16-byte blocks straight out of the message with no per-block buffer, and folds the per-block `0x01` bit into limb 4. RFC 8439 AEAD framing (empty AAD, `ciphertext || pad16 || LE64(0) || LE64(ct_len)`) is fed to that state without copying the ciphertext.
@@ -115,7 +154,10 @@ Only single-recipient X25519 encryption exists: no scrypt/passphrase recipients,
 - Matchers are minitest's: `assert_equal expected, actual`, `refute_equal`, `assert`, `refute`, `assert_raises(Age::Error) do ... end`, `flunk` (which is `NoReturn`, so `flunk ... unless x` narrows `x`). There is no `.should`, no `expect_raises`, and no `fail`.
 - `crystal spec` is the source of truth and needs no network and no Go toolchain. `spec/interop_spec.cr` has a live `age`-CLI group that calls `skip` when `Process.find_executable("age")` is nil, so CI stays green without the binary while a developer machine gets real writer-side coverage (commit 4b6dd95 removed an unconditional shell-out; the skip is what makes it safe to have again).
 - Primitive specs pin published vectors instead of round trips: RFC 7748 5.2 / 5.2-iterated / 6.1 for X25519, RFC 8439 for the AEAD, RFC 4231 for HMAC, RFC 5869 for HKDF, FIPS 180-4 for SHA-256, and BIP-173 case and length rules plus the Go-generated key strings for Bech32. Run the vector spec first when touching a primitive; it is the only thing that catches a symmetric bug.
-- `spec/testdata/` holds four recorded files, all decrypting to the same 42-byte plaintext (`PLAINTEXT` in the spec): `go_test.*` written by Go `age` v1.2.1, `crystal_test.*` written by this shard and verified with `age -d`, `multi_test.*` written by the CLI for two X25519 recipients and decrypted with the second identity so the first stanza must be skipped, and `ssh_test.age` with an ssh-ed25519 stanza before the X25519 one, decrypted with `crystal_test.key`. Key files are mode 600 and carry `# created:` / `# public key:` comment lines that the spec skips by filtering for the `AGE-SECRET-KEY-` prefix. Regenerating a key means re-encrypting its `.age` file too, and `crystal_test.*` must be re-verified with the CLI or it proves nothing.
+- `spec/testdata/` holds eight files in five recorded sets. `go_test.*`, `crystal_test.*`, `multi_test.*` and `ssh_test.age` all decrypt to the same 42-byte plaintext (`PLAINTEXT` in `spec/interop_spec.cr`): `go_test.*` was written by Go `age` v1.2.1, `crystal_test.*` by this shard and verified with `age -d`, `multi_test.*` by the CLI for two X25519 recipients and decrypted with the second identity so the first stanza must be skipped, and `ssh_test.age` has an ssh-ed25519 stanza before the X25519 one. `passphrase_test.age` is an armored scrypt file written by `age -p` with passphrase `age-crystal-test` (constant `PASSPHRASE` in `spec/integration_spec.cr`, work factor 18, so it is behind `AGE_SLOW_TESTS`); regenerating it needs a pty because `age -p` prompts on the terminal. Key files are mode 600 and carry `# created:` / `# public key:` comment lines that the spec skips by filtering for the `AGE-SECRET-KEY-` prefix. Regenerating a key means re-encrypting its `.age` file too, and `crystal_test.*` must be re-verified with the CLI or it proves nothing.
+- Two checks are gated on `ENV["AGE_SLOW_TESTS"]` because they cost seconds in a debug build: the RFC 7748 1,000,000-iteration X25519 vector and the logN 18 passphrase fixture. They must pass with `AGE_SLOW_TESTS=1 crystal spec` before a release.
+- `spec/fuzz_spec.cr` uses a fixed seed so a failure is reproducible; `AGE_FUZZ_ITERATIONS` raises the corpus size. It asserts that only `Age::Error` escapes, which is the contract every new parser branch has to keep.
+- `spec/ssh_spec.cr` and the ssh cases in `spec/integration_spec.cr` shell out to `ssh-keygen` to make a throwaway key and then to `age -d` to prove the stanza really interops; both skip when the binaries are absent.
 - `flunk` and the other assertions only exist inside a test block. File-scope helpers use `|| raise` instead (see `read_identity` in `spec/interop_spec.cr`) and must stay clean under `--warnings all --error-on-warnings`.
 - Style: bare `describe Age do` / `describe ".keygen"` nesting, lowercase `it "..."` descriptions, `assert_raises(Age::Error)` for failure paths. Add new failure cases to `describe "key validation"`.
 - Minitest derives a method name from each `it` string, so two identical descriptions in one `describe` are a compile error; keep them distinct.

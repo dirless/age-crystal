@@ -71,6 +71,63 @@ File.open("secret.tar.age", "r") do |input|
 end
 ```
 
+### Passphrases
+
+The same API accepts a passphrase, which writes an `scrypt` stanza instead of an
+X25519 one. The work factor is the base-two logarithm of scrypt's N and defaults to
+18, matching the `age` CLI:
+
+```crystal
+ciphertext = Age.encrypt("hello world", "correct horse battery staple")
+Age.decrypt_string(ciphertext, "correct horse battery staple")  # => "hello world"
+
+# A lower work factor is faster to write and read, and weaker.
+ciphertext = Age.encrypt("hello world", "passphrase", log_n: 14)
+```
+
+An scrypt stanza must be the only stanza in a header, so mixing a passphrase
+recipient with other recipients raises `Age::Error`.
+
+### Multiple recipients
+
+Every recipient gets its own stanza wrapping the same file key, so any one of the
+matching identities can decrypt:
+
+```crystal
+Age.encrypt("shared", [alice.public_key, bob.public_key])
+
+recipients = [
+  Age::X25519Recipient.new(alice.public_key),
+  Age::ScryptRecipient.new("passphrase"),
+]
+```
+
+### ASCII armor
+
+`armor: true` writes the PEM-like text form produced by `age -a`. Decryption detects
+armored input automatically, so no flag is needed on the way back:
+
+```crystal
+armored = Age.encrypt("hello world", keypair.public_key, armor: true)
+Age.decrypt_string(armored, keypair)  # => "hello world"
+
+Age.encrypt(input, output, keypair.public_key, armor: true)
+```
+
+Armor is streamed in both directions, so the constant-memory property holds for
+armored files too.
+
+### SSH recipients
+
+SSH public keys can be used as recipients (`ssh-ed25519` and `ssh-rsa`, the latter
+at 2048 bits or more). Only the encryption side is implemented: decrypting an
+SSH-addressed file requires a SHA-512 based conversion of the private key, which
+this shard does not implement.
+
+```crystal
+sealed = Age.encrypt("hello", Age::SSH::Recipient.new(File.read("id_ed25519.pub")))
+```
+
 ## API
 
 ### `Age.keygen`
@@ -90,33 +147,49 @@ with an existing key).
 ### `Age.encrypt`
 
 ```crystal
-Age.encrypt(data : Bytes | String, recipient : PublicKey) : Bytes
-Age.encrypt(input : IO, output : IO, recipient : PublicKey) : Nil
+Age.encrypt(data : Bytes | String, recipient : PublicKey, armor : Bool = false) : Bytes
+Age.encrypt(data : Bytes | String, recipients : Array(PublicKey), armor : Bool = false) : Bytes
+Age.encrypt(data : Bytes | String, recipients : Enumerable(Recipient), armor : Bool = false) : Bytes
+Age.encrypt(data : Bytes | String, passphrase : String, armor : Bool = false, log_n : Int32 = Scrypt::DEFAULT_LOG_N) : Bytes
+Age.encrypt(input : IO, output : IO, recipient : PublicKey | Recipient, armor : Bool = false) : Nil
+Age.encrypt(input : IO, output : IO, recipients : Enumerable(Recipient), armor : Bool = false) : Nil
+Age.encrypt(input : IO, output : IO, passphrase : String, armor : Bool = false, log_n : Int32 = Scrypt::DEFAULT_LOG_N) : Nil
 ```
 
-Encrypts `data` for `recipient`. Each call produces a different ciphertext
-(ephemeral key per encryption).
+Encrypts `data` for one or more recipients. Each call produces a different ciphertext
+(ephemeral key per encryption) and every recipient gets its own stanza.
 
 ### `Age.decrypt`
 
 ```crystal
-Age.decrypt(ciphertext : Bytes, identity : SecretKey | Keypair) : Bytes
-Age.decrypt_string(ciphertext : Bytes, identity : SecretKey | Keypair) : String
-Age.decrypt(input : IO, output : IO, identity : SecretKey | Keypair) : Nil
+Age.decrypt(ciphertext : Bytes, identity : SecretKey | Keypair | Identity) : Bytes
+Age.decrypt(ciphertext : Bytes, passphrase : String) : Bytes
+Age.decrypt_string(ciphertext : Bytes, identity : SecretKey | Keypair | Identity) : String
+Age.decrypt_string(ciphertext : Bytes, passphrase : String) : String
+Age.decrypt(input : IO, output : IO, identity : SecretKey | Keypair | Identity) : Nil
+Age.decrypt(input : IO, output : IO, passphrase : String) : Nil
 ```
 
 Decrypting with a `Keypair` skips deriving the public key, which is one X25519
 scalar multiplication per call. Cache the keypair when decrypting many envelopes
-with the same identity.
+with the same identity. Binary and armored ciphertext are both accepted, and stanzas
+addressed to other recipients, or of types this shard does not implement, are skipped.
 
 ## Key types
 
 - `Age::PublicKey`: wraps `age1...` strings
 - `Age::SecretKey`: wraps `AGE-SECRET-KEY-1...` strings; `#public_key` derives the matching public key
 - `Age::Keypair`  : holds both, returned by `Age.keygen`
+- `Age::X25519Recipient`, `Age::ScryptRecipient`, `Age::SSH::Recipient`, `Age::StanzaRecipient`: recipients for the multi-recipient API
+- `Age::X25519Identity`, `Age::ScryptIdentity`: identities for the generic `decrypt` overloads
+- `Age::Armor`: `encode` / `detect` / `Reader` / `Writer` for the ASCII armor form
 
 The two key structs validate their prefix on construction and their length, HRP and
 Bech32 checksum when they are used, raising `Age::Error` on any mismatch.
+
+`Age::StanzaRecipient` is an escape hatch for stanza types this shard cannot wrap
+itself, such as age plugins: the caller supplies the finished stanza and is responsible
+for having wrapped the file key in it.
 
 ## Performance
 
@@ -144,11 +217,14 @@ because memory use does not follow the payload size.
 
 ## Limitations
 
-- X25519 recipients only: no scrypt/passphrase recipients, no SSH recipients, no plugin stanzas.
-- One recipient per encryption call. Decryption does skip stanzas written for other recipients or of unknown type.
-- Binary format only: ASCII-armored (`age -a`) files are not supported.
-- Not hardened against a local attacker who can observe memory (no zeroization), and Crystal's
-  garbage collector does not offer constant-time guarantees for the secrets themselves.
+- Recipients: native X25519, passphrase (scrypt), SSH (`ssh-ed25519` and `ssh-rsa`, encryption
+  only) and arbitrary plugin stanzas through `Age::StanzaRecipient`. There is no age plugin
+  protocol client, and SSH-addressed files cannot be decrypted here.
+- No `age-plugin` and no p256tag / mlkem768x25519 (post-quantum) recipient types.
+- Secrets are wiped with `Age::Secure.zeroize` on the way out, but Crystal has no volatile
+  store, so the wipe is best effort against an aggressive optimizer. Constant-time behaviour
+  is limited to `Age::ConstantTime.eq` and the branch-free primitives; there is no guarantee
+  against a local attacker who observes memory or the scheduler.
 
 ## Error handling
 
@@ -161,8 +237,15 @@ crystal spec
 ```
 
 The suite pins the primitives against published vectors (RFC 7748, RFC 8439, RFC 4231,
-RFC 5869, FIPS 180-4, BIP-173) and decrypts files recorded from the Go `age` CLI. A
-live interop group runs the real `age` binary when it is on `PATH` and skips otherwise.
+RFC 5869, RFC 7914, FIPS 180-4, BIP-173) and decrypts files recorded from the Go `age`
+CLI, including an armored passphrase file. A live interop group runs the real `age`
+binary when it is on `PATH` and skips otherwise. Two slow checks (the RFC 7748
+1,000,000-iteration vector and the default-work-factor passphrase fixture) run only
+with `AGE_SLOW_TESTS=1`.
+
+A randomized corpus in `spec/fuzz_spec.cr` feeds random and mutated ciphertexts to
+`Age.decrypt` and asserts that only `Age::Error` escapes; raise the iteration count
+with `AGE_FUZZ_ITERATIONS`.
 
 ## License
 

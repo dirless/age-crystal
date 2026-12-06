@@ -74,6 +74,10 @@ module Age
     end
 
     # Splits raw age file bytes into (header_string, body_bytes).
+    #
+    # A helper for callers that already hold the whole file in memory: Age.decrypt
+    # streams through Format.read_header on the open IO instead, so nothing inside
+    # this shard calls split.
     def self.split(data : Bytes) : {String, Bytes}
       pos = 0
       while pos < data.size

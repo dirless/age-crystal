@@ -1,0 +1,322 @@
+require "../src/age-crystal"
+require "../src/age/armor"
+require "./support/minitest_helper"
+
+ARMOR_AGE_CLI = Process.find_executable("age")
+
+# IO#to_slice only exists on memory streams, so drain by hand.
+private def armor_read_all(io : IO) : Bytes
+  io.gets_to_end.to_slice
+end
+
+private def armor_decode(armored : String) : Bytes
+  armor_read_all(Age::Armor::Reader.new(IO::Memory.new(armored)))
+end
+
+private def armor_read_in_steps(armored : String, chunk : Int32) : Bytes
+  reader = Age::Armor::Reader.new(IO::Memory.new(armored))
+  output = IO::Memory.new
+  buffer = Bytes.new(chunk)
+  while (n = reader.read(buffer)) > 0
+    output.write(buffer[0, n])
+  end
+  output.to_slice
+end
+
+# Hands out at most `@step` bytes per read, so short reads must be handled.
+private class TrickleIO < IO
+  def initialize(@data : Bytes, @step : Int32)
+    @pos = 0
+  end
+
+  def read(slice : Bytes) : Int32
+    return 0 if @pos >= @data.size
+
+    count = Math.min(Math.min(@step, slice.size), @data.size - @pos)
+    @data[@pos, count].copy_to(slice)
+    @pos += count
+    count
+  end
+
+  def write(slice : Bytes) : NoReturn
+    raise IO::Error.new "read only"
+  end
+end
+
+private def armor_run_age_cli(args : Array(String), input : Bytes) : {Bool, Bytes}
+  cli = ARMOR_AGE_CLI || raise "age CLI not installed"
+  captured = IO::Memory.new
+  status = Process.run(cli, args: args, input: IO::Memory.new(input), output: captured, error: Process::Redirect::Close)
+  {status.success?, captured.to_slice.dup}
+end
+
+describe Age::Armor do
+  describe ".encode" do
+    it "wraps the body in the armor markers" do
+      armored = String.new(Age::Armor.encode("hello".to_slice))
+      lines = armored.lines(chomp: true)
+
+      assert_equal Age::Armor::BEGIN_MARKER, lines.first
+      assert_equal Age::Armor::END_MARKER, lines.last
+      assert armored.ends_with?('\n'), "armored output must end with a newline"
+    end
+
+    it "emits an empty body for empty input" do
+      armored = String.new(Age::Armor.encode(Bytes.empty))
+      assert_equal "#{Age::Armor::BEGIN_MARKER}\n#{Age::Armor::END_MARKER}\n", armored
+    end
+
+    it "wraps body lines at 64 columns" do
+      {0, 1, 47, 48, 49, 1024, 4096}.each do |size|
+        armored = String.new(Age::Armor.encode(Random::Secure.random_bytes(size)))
+        lines = armored.lines(chomp: true)[1..-2]
+
+        lines.each { |line| assert line.size <= Age::Armor::LINE_WIDTH, "line of #{line.size} chars at size #{size}" }
+        lines[0..-2].each { |line| assert_equal Age::Armor::LINE_WIDTH, line.size, "short non-final line at size #{size}" }
+        assert_equal (size + Age::Armor::CHUNK_SIZE - 1) // Age::Armor::CHUNK_SIZE, lines.size
+      end
+    end
+
+    it "streams from an IO without buffering the whole input" do
+      data = Random::Secure.random_bytes(100_000)
+      output = IO::Memory.new
+      Age::Armor.encode(IO::Memory.new(data), output)
+      assert_equal data.hexstring, armor_decode(output.to_s).hexstring
+    end
+
+    it "handles sources that return short reads" do
+      data = Random::Secure.random_bytes(100)
+      output = IO::Memory.new
+      Age::Armor.encode(TrickleIO.new(data, 7), output)
+      assert_equal data.hexstring, armor_decode(output.to_s).hexstring
+    end
+  end
+
+  describe "round trip" do
+    it "survives encode and Reader for tricky sizes" do
+      {0, 1, 2, 3, 47, 48, 49, 96, 1024}.each do |size|
+        data = Random::Secure.random_bytes(size)
+        armored = Age::Armor.encode(data)
+        assert_equal data.hexstring, armor_decode(String.new(armored)).hexstring, "size #{size}"
+      end
+    end
+
+    it "survives a 100_000 byte buffer" do
+      data = Random::Secure.random_bytes(100_000)
+      armored = Age::Armor.encode(data)
+      assert_equal data.hexstring, armor_decode(String.new(armored)).hexstring
+    end
+
+    it "serves reads smaller than one decoded line from a remainder buffer" do
+      data = Random::Secure.random_bytes(200)
+      armored = String.new(Age::Armor.encode(data))
+
+      assert_equal data.hexstring, armor_read_in_steps(armored, 1).hexstring
+      assert_equal data.hexstring, armor_read_in_steps(armored, 7).hexstring
+      assert_equal data.hexstring, armor_read_in_steps(armored, 48).hexstring
+      assert_equal data.hexstring, armor_read_in_steps(armored, 4096).hexstring
+    end
+
+    it "streams an armor larger than the skipped-text cap" do
+      keypair = Age.keygen
+      plaintext = Random::Secure.random_bytes(1_100_000)
+      reader = Age::Armor::Reader.new(IO::Memory.new(Age::Armor.encode(Age.encrypt(plaintext, keypair.public_key))))
+
+      output = IO::Memory.new
+      Age.decrypt(reader, output, keypair)
+      assert_equal plaintext.hexstring, output.to_slice.hexstring
+    end
+
+    it "round trips an age file through Age.decrypt" do
+      keypair = Age.keygen
+      plaintext = "armored age file 🦝"
+      armored = Age::Armor.encode(Age.encrypt(plaintext, keypair.public_key))
+
+      # The reader stands in for the file itself, so streaming decryption works.
+      reader = Age::Armor::Reader.new(IO::Memory.new(armored))
+      output = IO::Memory.new
+      Age.decrypt(reader, output, keypair)
+      assert_equal plaintext, output.to_s
+    end
+  end
+
+  describe "Reader" do
+    it "reports EOF as a zero read" do
+      reader = Age::Armor::Reader.new(IO::Memory.new(String.new(Age::Armor.encode("abc".to_slice))))
+      armor_read_all(reader)
+      assert_equal 0, reader.read(Bytes.new(16))
+    end
+
+    it "skips text around the armor" do
+      armored = String.new(Age::Armor.encode("wrapped".to_slice))
+      pasted = "Sure, here is your file:\n\n#{armored}\nLet me know if that helps.\n"
+      assert_equal "wrapped", String.new(armor_decode(pasted))
+    end
+
+    it "accepts CRLF line endings" do
+      armored = String.new(Age::Armor.encode("crlf".to_slice)).gsub('\n', "\r\n")
+      assert_equal "crlf", String.new(armor_decode(armored))
+    end
+
+    it "accepts surrounding whitespace on the markers" do
+      armored = String.new(Age::Armor.encode("padded".to_slice))
+      mangled = armored.lines(chomp: true).map { |line| "  #{line}  " }.join('\n')
+      assert_equal "padded", String.new(armor_decode(mangled))
+    end
+
+    it "accepts unpadded base64" do
+      data = "1234567".to_slice
+      armored = String.new(Age::Armor.encode(data))
+      body = armored.lines(chomp: true)[1].rstrip('=')
+      unpadded = [Age::Armor::BEGIN_MARKER, body, Age::Armor::END_MARKER].join('\n') + '\n'
+      assert_equal data.hexstring, armor_decode(unpadded).hexstring
+      assert_equal "1234567", String.new(armor_decode(unpadded))
+    end
+
+    it "works through IO#gets and IO#read_fully" do
+      keypair = Age.keygen
+      data = Age.encrypt(Random::Secure.random_bytes(150), keypair.public_key)
+      reader = Age::Armor::Reader.new(IO::Memory.new(Age::Armor.encode(data)))
+
+      first = reader.gets('\n', chomp: false) || raise "expected a header line"
+      assert_equal "#{Age::Format::MAGIC}\n", first
+
+      rest = Bytes.new(data.size - first.bytesize)
+      reader.read_fully(rest)
+      assert_equal data.hexstring, (first.to_slice + rest).hexstring
+    end
+
+    it "raises when the begin marker is missing" do
+      assert_raises(Age::Error) { armor_decode("not armor at all\n") }
+    end
+
+    it "raises when the end marker is missing" do
+      armored = String.new(Age::Armor.encode("truncated".to_slice))
+      truncated = armored.lines(chomp: true)[0..-2].join('\n') + '\n'
+      assert_raises(Age::Error) { armor_decode(truncated) }
+    end
+
+    it "treats a body-less armor as an empty stream" do
+      # Encoding an empty payload produces exactly this, and the age CLI accepts
+      # it too, so the round trip has to hold for zero bytes as well.
+      empty = "#{Age::Armor::BEGIN_MARKER}\n#{Age::Armor::END_MARKER}\n"
+      assert_equal 0, armor_decode(empty).size
+    end
+
+    it "raises on invalid base64" do
+      invalid = "#{Age::Armor::BEGIN_MARKER}\nnot*base64\n#{Age::Armor::END_MARKER}\n"
+      assert_raises(Age::Error) { armor_decode(invalid) }
+    end
+
+    it "raises on a body line wider than 64 characters" do
+      wide = "#{Age::Armor::BEGIN_MARKER}\n#{Base64.strict_encode(Random::Secure.random_bytes(51))}\n#{Age::Armor::END_MARKER}\n"
+      assert_raises(Age::Error) { armor_decode(wide) }
+    end
+
+    it "raises instead of buffering too much leading text" do
+      junk = "x" * (Age::Armor::MAX_SKIPPED + 1)
+      assert_raises(Age::Error) { armor_decode(junk) }
+    end
+  end
+
+  describe ".detect" do
+    it "passes binary input through unchanged" do
+      keypair = Age.keygen
+      ciphertext = Age.encrypt("binary path", keypair.public_key)
+
+      detected = Age::Armor.detect(IO::Memory.new(ciphertext))
+      output = IO::Memory.new
+      IO.copy(detected, output)
+      assert_equal ciphertext.hexstring, output.to_slice.hexstring
+    end
+
+    it "passes input with invalid UTF-8 through unchanged" do
+      data = Random::Secure.random_bytes(500)
+      detected = Age::Armor.detect(IO::Memory.new(data))
+      output = IO::Memory.new
+      IO.copy(detected, output)
+      assert_equal data.hexstring, output.to_slice.hexstring
+    end
+
+    it "decodes armored output" do
+      keypair = Age.keygen
+      ciphertext = Age.encrypt("armored path", keypair.public_key)
+      armored = Age::Armor.encode(ciphertext)
+
+      detected = Age::Armor.detect(IO::Memory.new(armored))
+      assert_equal "armored path", Age.decrypt_string(armor_read_all(detected), keypair.secret_key)
+    end
+
+    it "decodes armor preceded by pasted text" do
+      keypair = Age.keygen
+      ciphertext = Age.encrypt("pasted path", keypair.public_key)
+      pasted = "Here you go:\n\n" + String.new(Age::Armor.encode(ciphertext))
+
+      detected = Age::Armor.detect(IO::Memory.new(pasted))
+      assert_equal "pasted path", Age.decrypt_string(armor_read_all(detected), keypair.secret_key)
+    end
+
+    it "raises instead of buffering too much leading text" do
+      junk = "y" * (Age::Armor::MAX_SKIPPED + 1)
+      assert_raises(Age::Error) { Age::Armor.detect(IO::Memory.new(junk)) }
+    end
+
+    it "still reports garbage as an age error downstream" do
+      keypair = Age.keygen
+      garbage = Random::Secure.random_bytes(300)
+      detected = Age::Armor.detect(IO::Memory.new(garbage))
+      assert_raises(Age::Error) { Age.decrypt(detected, IO::Memory.new, keypair) }
+    end
+  end
+
+  describe "age CLI interop" do
+    it "decodes armored output from the age CLI" do
+      skip "age CLI not installed" unless ARMOR_AGE_CLI
+      keypair = Age.keygen
+      plaintext = Random::Secure.random_bytes(50_000)
+
+      ok, armored = armor_run_age_cli(["-a", "-e", "-r", keypair.public_key.value], plaintext)
+      assert ok, "age failed to encrypt"
+
+      decoded = armor_read_all(Age::Armor::Reader.new(IO::Memory.new(armored)))
+      assert_equal plaintext.hexstring, Age.decrypt(decoded, keypair.secret_key).hexstring
+    end
+
+    it "writes armor the age CLI decrypts" do
+      skip "age CLI not installed" unless ARMOR_AGE_CLI
+      keypair = Age.keygen
+      plaintext = Random::Secure.random_bytes(70_000)
+
+      File.tempfile("age-identity") do |file|
+        file.print(keypair.secret_key.value)
+        file.flush
+
+        armored = Age::Armor.encode(Age.encrypt(plaintext, keypair.public_key))
+        ok, recovered = armor_run_age_cli(["-d", "-i", file.path], armored)
+        assert ok, "age failed to decrypt our armored output"
+        assert_equal plaintext.hexstring, recovered.hexstring
+      end
+    end
+
+    it "matches the age CLI armor structure" do
+      skip "age CLI not installed" unless ARMOR_AGE_CLI
+      keypair = Age.keygen
+      plaintext = Random::Secure.random_bytes(1000)
+
+      ok, cli_armored = armor_run_age_cli(["-a", "-e", "-r", keypair.public_key.value], plaintext)
+      assert ok, "age failed to encrypt"
+      ours = String.new(Age::Armor.encode(Age.encrypt(plaintext, keypair.public_key)))
+
+      cli_lines = String.new(cli_armored).lines(chomp: true)
+      our_lines = ours.lines(chomp: true)
+
+      assert_equal cli_lines.first, our_lines.first
+      assert_equal cli_lines.last, our_lines.last
+      assert ours.ends_with?('\n')
+      assert_equal cli_lines.size, our_lines.size
+      our_lines[1..-2].each { |line| assert_equal 64, line.size }
+      first_line = Age::Armor::Reader.new(IO::Memory.new(ours)).gets('\n', chomp: true)
+      assert_equal Age::Format::MAGIC, first_line
+    end
+  end
+end
