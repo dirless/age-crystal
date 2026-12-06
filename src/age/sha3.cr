@@ -40,18 +40,15 @@ module Age
       0x0000000080000001_u64, 0x8000000080008008_u64,
     ]
 
-    # Rotation offsets for the rho step, indexed by the walk in `PI_LANES`.
-    ROTATION_OFFSETS = StaticArray[
-      1_u32, 3_u32, 6_u32, 10_u32, 15_u32, 21_u32, 28_u32, 36_u32,
-      45_u32, 55_u32, 2_u32, 14_u32, 27_u32, 41_u32, 56_u32, 8_u32,
-      25_u32, 43_u32, 62_u32, 18_u32, 39_u32, 61_u32, 20_u32, 44_u32,
-    ]
-
-    # Lanes visited by the combined rho and pi steps, in the order the
-    # rotation offsets above apply to them.
-    PI_LANES = StaticArray[
-      10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4,
-      15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
+    # Lanes visited by the combined rho and pi steps, each paired with the
+    # rotation offset that applies to it, in walk order. `permute` unrolls this
+    # table at compile time, so it is the single source of truth for both steps
+    # and no lane index or rotation offset reaches run time.
+    PI_RHO = [
+      [10, 1], [7, 3], [11, 6], [17, 10], [18, 15], [3, 21],
+      [5, 28], [16, 36], [8, 45], [21, 55], [24, 2], [4, 14],
+      [15, 27], [23, 41], [19, 56], [13, 8], [12, 25], [2, 43],
+      [20, 62], [14, 18], [22, 39], [9, 61], [6, 20], [1, 44],
     ]
 
     # Widest rate of the four variants, and the size of the fixed absorption
@@ -155,7 +152,7 @@ module Age
       # cleared first because a streamed message can leave bytes from the
       # previous block there; only [0, block_len) is fresh input.
       private def pad : Nil
-        (@block_len...@rate).each { |i| @block[i] = 0_u8 }
+        (@block.to_unsafe + @block_len).clear(@rate - @block_len)
         @block[@block_len] = @domain
         @block[@rate - 1] ^= 0x80_u8
         absorb(@block.to_slice[0, @rate])
@@ -165,22 +162,49 @@ module Age
       end
 
       # XOR one full rate-size block into the state and permute. Bytes are
-      # packed into lanes little endian, as FIPS 202 section 3.1.2 requires,
-      # so this is correct on any endianness.
+      # packed into lanes little endian, as FIPS 202 section 3.1.2 requires.
       private def absorb(block : Bytes) : Nil
-        off = 0
+        sp = @state.to_unsafe
+        bp = block.to_unsafe
+        lanes = block.size // 8
         lane = 0
-        while off + 8 <= block.size
-          @state[lane] ^= IO::ByteFormat::LittleEndian.decode(UInt64, block[off, 8])
-          off += 8
-          lane += 1
-        end
+        # Whole 64-bit lane reads are only defined when the block starts on an
+        # 8-byte boundary: the internal buffer is a byte array, and a caller's
+        # slice can start anywhere. The other branch assembles the same
+        # little-endian value without assuming alignment.
+        {% if flag?(:little_endian) %}
+          if (bp.address & 7) == 0
+            words = bp.as(UInt64*)
+            while lane < lanes
+              sp[lane] ^= words[lane]
+              lane += 1
+            end
+          else
+            while lane < lanes
+              sp[lane] ^= lane_le(bp + lane * 8)
+              lane += 1
+            end
+          end
+        {% else %}
+          while lane < lanes
+            sp[lane] ^= lane_le(bp + lane * 8)
+            lane += 1
+          end
+        {% end %}
+        off = lanes * 8
         if off < block.size
           word = 0_u64
-          (block.size - off).times { |i| word |= block[off + i].to_u64 << (8 * i) }
-          @state[lane] ^= word
+          (block.size - off).times { |i| word |= bp[off + i].to_u64 << (8 * i) }
+          sp[lane] ^= word
         end
         permute
+      end
+
+      # One little-endian lane read from a possibly unaligned pointer.
+      @[AlwaysInline]
+      private def lane_le(p : Pointer(UInt8)) : UInt64
+        p[0].to_u64 | p[1].to_u64 << 8 | p[2].to_u64 << 16 | p[3].to_u64 << 24 |
+          p[4].to_u64 << 32 | p[5].to_u64 << 40 | p[6].to_u64 << 48 | p[7].to_u64 << 56
       end
 
       # Copy *take* output bytes starting at *offset* inside the current block.
@@ -198,37 +222,49 @@ module Age
 
       # The Keccak-f[1600] permutation, FIPS 202 section 3.2: 24 rounds of
       # theta, rho, pi, chi and iota over the 25 lanes of the state.
+      #
+      # Theta, the rho/pi walk and chi are unrolled from `PI_RHO` at compile
+      # time, so every lane is a constant offset into the state and the inner
+      # loop carries no modular index arithmetic.
       private def permute : Nil
-        column = uninitialized UInt64[5]
-        spare = uninitialized UInt64[5]
-
         24.times do |round|
           # Theta: parity of each column, then XOR the two neighbouring
           # parities back into every lane of the column.
-          5.times do |x|
-            column[x] = @state[x] ^ @state[x + 5] ^ @state[x + 10] ^ @state[x + 15] ^ @state[x + 20]
-          end
-          5.times do |x|
-            d = column[(x + 4) % 5] ^ column[(x + 1) % 5].rotate_left(1)
-            5.times { |y| @state[x + 5 * y] ^= d }
-          end
+          {% for x in 0...5 %}
+            c{{ x }} = @state[{{ x }}] ^ @state[{{ x + 5 }}] ^ @state[{{ x + 10 }}] ^ @state[{{ x + 15 }}] ^ @state[{{ x + 20 }}]
+          {% end %}
+          {% for x in 0...5 %}
+            d = c{{ (x + 4) % 5 }} ^ c{{ (x + 1) % 5 }}.rotate_left(1)
+            {% for y in 0...5 %}
+              @state[{{ x + 5 * y }}] ^= d
+            {% end %}
+          {% end %}
 
           # Rho and pi walk the 24 non-origin lanes once, rotating each by its
           # own offset and writing it into the lane pi sends it to.
           carried = @state[1]
-          24.times do |i|
-            target = PI_LANES[i]
-            next_lane = @state[target]
-            @state[target] = carried.rotate_left(ROTATION_OFFSETS[i])
+          {% for pair in PI_RHO %}
+            {% lane = pair[0] %}
+            {% rot = pair[1] %}
+            next_lane = @state[{{ lane }}]
+            @state[{{ lane }}] = carried.rotate_left({{ rot }})
             carried = next_lane
-          end
+          {% end %}
 
           # Chi: the only non-linear step, over each of the five rows.
-          5.times do |y|
-            base = 5 * y
-            5.times { |x| spare[x] = @state[base + x] }
-            5.times { |x| @state[base + x] ^= (~spare[(x + 1) % 5]) & spare[(x + 2) % 5] }
-          end
+          {% for y in 0...5 %}
+            {% base = 5 * y %}
+            t0 = @state[{{ base }}]
+            t1 = @state[{{ base + 1 }}]
+            t2 = @state[{{ base + 2 }}]
+            t3 = @state[{{ base + 3 }}]
+            t4 = @state[{{ base + 4 }}]
+            @state[{{ base }}] ^= (~t1) & t2
+            @state[{{ base + 1 }}] ^= (~t2) & t3
+            @state[{{ base + 2 }}] ^= (~t3) & t4
+            @state[{{ base + 3 }}] ^= (~t4) & t0
+            @state[{{ base + 4 }}] ^= (~t0) & t1
+          {% end %}
 
           # Iota: break the symmetry between rounds.
           @state[0] ^= ROUND_CONSTANTS[round]

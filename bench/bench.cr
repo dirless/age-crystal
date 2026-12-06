@@ -17,6 +17,10 @@ require "../src/age-crystal"
 #
 #   AGE_BENCH_MAX_US="X25519 scalarmult=80;encrypt 1 MiB=4000;SHA-256 1 MiB=2000" \
 #     /tmp/age-bench
+#
+# The armored rows are separate labels ("encrypt 1 MiB armored" and
+# "decrypt 1 MiB armored") because the binary rows cannot see a regression in
+# the base64 wrapping.
 
 # Every measurement, in microseconds, keyed by the printed label, so the
 # optional budget check at the end can look them up.
@@ -69,6 +73,12 @@ payloads.each do |name, data|
   timings["decrypt #{name}"] = measure("decrypt #{name}", iterations) { Age.decrypt(sealed, keypair) }
 end
 
+# The armored paths are where the base64 wrapping happens, so they get their own
+# rows: the binary measurements above cannot see a regression in them.
+armored_large = Age.encrypt(large, keypair.public_key, armor: true)
+timings["encrypt 1 MiB armored"] = measure("encrypt 1 MiB armored", 5) { Age.encrypt(large, keypair.public_key, armor: true) }
+timings["decrypt 1 MiB armored"] = measure("decrypt 1 MiB armored", 5) { Age.decrypt(armored_large, keypair) }
+
 timings["ChaCha20-Poly1305"] = measure("ChaCha20-Poly1305 1 MiB", 5) { Age::ChaCha20Poly1305.encrypt(key32, nonce12, large) }
 timings["SHA-256"] = measure("SHA-256 1 MiB", 5) { Age::SHA256.digest(large) }
 timings["HMAC-SHA-256"] = measure("HMAC-SHA-256 1 MiB", 5) { Age::HMAC.digest(key32, large) }
@@ -77,6 +87,8 @@ puts
 puts "throughput (1 MiB)"
 report_throughput("encrypt", 1.0, timings["encrypt 1 MiB"])
 report_throughput("decrypt", 1.0, timings["decrypt 1 MiB"])
+report_throughput("encrypt armored", 1.0, timings["encrypt 1 MiB armored"])
+report_throughput("decrypt armored", 1.0, timings["decrypt 1 MiB armored"])
 report_throughput("ChaCha20-Poly1305", 1.0, timings["ChaCha20-Poly1305"])
 report_throughput("SHA-256", 1.0, timings["SHA-256"])
 report_throughput("HMAC-SHA-256", 1.0, timings["HMAC-SHA-256"])

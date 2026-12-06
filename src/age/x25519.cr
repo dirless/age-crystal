@@ -23,7 +23,9 @@ module Age
 
     # Field element: five limbs, little endian, limb i is the coefficient of
     # 2^(51 * i). fe_carry keeps every limb but the first below 2^51 and may
-    # leave the first up to 19 above 2^51; fe_tobytes reduces exactly.
+    # leave the first up to 19 above 2^51. fe_add and fe_sub skip that carry
+    # and leave every limb below 2^53, which fe_mul and fe_sq accept; fe_tobytes
+    # reduces exactly.
     private alias Fe = StaticArray(UInt64, 5)
 
     # u-coordinate of the Curve25519 base point, 9 as 32 little-endian bytes.
@@ -38,13 +40,20 @@ module Age
     private ONE  = StaticArray[1_u64, 0_u64, 0_u64, 0_u64, 0_u64]
     private ZERO = StaticArray[0_u64, 0_u64, 0_u64, 0_u64, 0_u64]
 
-    # Load 8 little-endian bytes at offset without assuming alignment.
+    # Load 8 little-endian bytes at offset. The bytes are assembled by hand so
+    # a caller can pass an unaligned view: a typed 64-bit load would attach an
+    # alignment assumption the input does not make.
+    @[AlwaysInline]
     private def self.load64(s : Bytes, offset : Int32) : UInt64
-      IO::ByteFormat::LittleEndian.decode(UInt64, s[offset, 8])
+      p = s.to_unsafe + offset
+      p[0].to_u64 | p[1].to_u64 << 8 | p[2].to_u64 << 16 | p[3].to_u64 << 24 |
+        p[4].to_u64 << 32 | p[5].to_u64 << 40 | p[6].to_u64 << 48 | p[7].to_u64 << 56
     end
 
+    @[AlwaysInline]
     private def self.store64(value : UInt64, s : Bytes, offset : Int32) : Nil
-      IO::ByteFormat::LittleEndian.encode(value, s[offset, 8])
+      p = s.to_unsafe + offset
+      8.times { |i| p[i] = (value >> (8 * i)).to_u8! }
     end
 
     # Decode 32 little-endian bytes into five 51-bit limbs. The limbs hold
@@ -63,6 +72,7 @@ module Age
     # the top limb is folded back into limb 0 multiplied by 19, which is the
     # reduction 2^255 = 19 (mod p). Limb 0 can be left up to 19 above 2^51;
     # fe_frombytes accepts that, fe_mul and fe_tobytes tighten it further.
+    @[AlwaysInline]
     private def self.fe_carry(h : Fe) : Fe
       h0 = h[0]
       h1 = h[1]
@@ -91,6 +101,7 @@ module Age
 
     # Carry chain for products, which arrive as UInt128 accumulators. Doing the
     # shifts at double width keeps every limb inside 64 bits once it is masked.
+    @[AlwaysInline]
     private def self.fe_carry_wide(h0 : UInt128, h1 : UInt128, h2 : UInt128, h3 : UInt128,
                                    h4 : UInt128) : Fe
       c = h0 >> 51
@@ -109,31 +120,56 @@ module Age
       h4 &= MASK51_128
       h0 &+= c &* 19
 
-      fe_carry(StaticArray[h0.to_u64!, h1.to_u64!, h2.to_u64!, h3.to_u64!, h4.to_u64!])
+      # Fold the carry out of limb 0 once more, exactly as fe_carry would,
+      # without the call.
+      x0 = h0.to_u64!
+      x1 = h1.to_u64!
+      x2 = h2.to_u64!
+      x3 = h3.to_u64!
+      x4 = h4.to_u64!
+      c = x0 >> 51
+      x0 &= MASK51
+      x1 &+= c
+      c = x1 >> 51
+      x1 &= MASK51
+      x2 &+= c
+      c = x2 >> 51
+      x2 &= MASK51
+      x3 &+= c
+      c = x3 >> 51
+      x3 &= MASK51
+      x4 &+= c
+      c = x4 >> 51
+      x4 &= MASK51
+      x0 &+= c &* 19
+      StaticArray[x0, x1, x2, x3, x4]
     end
 
+    @[AlwaysInline]
     private def self.fe_add(a : Fe, b : Fe) : Fe
-      fe_carry(StaticArray[
+      StaticArray[
         a[0] &+ b[0],
         a[1] &+ b[1],
         a[2] &+ b[2],
         a[3] &+ b[3],
         a[4] &+ b[4],
-      ])
+      ]
     end
 
+    @[AlwaysInline]
     private def self.fe_sub(a : Fe, b : Fe) : Fe
-      fe_carry(StaticArray[
+      StaticArray[
         a[0] &+ TWO_P_0 &- b[0],
         a[1] &+ TWO_P_N &- b[1],
         a[2] &+ TWO_P_N &- b[2],
         a[3] &+ TWO_P_N &- b[3],
         a[4] &+ TWO_P_N &- b[4],
-      ])
+      ]
     end
 
     # Schoolbook product in radix 2^51. Coefficient 5 folds into coefficient 0
     # as 2^255 = 19, so the terms that wrap take a factor of 19.
+    @[AlwaysInline]
     private def self.fe_mul(a : Fe, b : Fe) : Fe
       a0 = a[0].to_u128
       a1 = a[1].to_u128
@@ -156,6 +192,7 @@ module Age
     end
 
     # Squaring uses the doubled cross products: 15 multiplications instead of 25.
+    @[AlwaysInline]
     private def self.fe_sq(a : Fe) : Fe
       a0 = a[0].to_u128
       a1 = a[1].to_u128
@@ -175,6 +212,7 @@ module Age
     # Multiply by 121666, the ladder constant used as bb + 121666 * (aa - bb),
     # which equals aa + 121665 * (aa - bb) in the field and matches the ref10
     # ladder formulation.
+    @[AlwaysInline]
     private def self.fe_mul121666(a : Fe) : Fe
       # 121666 is 17 bits, so a 51-bit limb can only be scaled at double width.
       m = 121666_u128
@@ -250,19 +288,22 @@ module Age
       bytes
     end
 
-    # Exchange a and b when swap is 1, leave them alone when it is 0. mask is
-    # all ones or all zeros, so the swap is two XORs per limb with no branch.
-    private def self.fe_cswap(a : Fe, b : Fe, swap : UInt64) : {Fe, Fe}
+    # Exchange a and b in place when swap is 1, leave them alone when it is 0.
+    # mask is all ones or all zeros, so the swap is two XORs per limb with no
+    # branch, and the pointers avoid returning two field elements by value.
+    @[AlwaysInline]
+    private def self.fe_cswap!(a : Pointer(Fe), b : Pointer(Fe), swap : UInt64) : Nil
       mask = 0_u64 &- swap
-      t0 = (a[0] ^ b[0]) & mask
-      t1 = (a[1] ^ b[1]) & mask
-      t2 = (a[2] ^ b[2]) & mask
-      t3 = (a[3] ^ b[3]) & mask
-      t4 = (a[4] ^ b[4]) & mask
-      {
-        StaticArray[a[0] ^ t0, a[1] ^ t1, a[2] ^ t2, a[3] ^ t3, a[4] ^ t4],
-        StaticArray[b[0] ^ t0, b[1] ^ t1, b[2] ^ t2, b[3] ^ t3, b[4] ^ t4],
-      }
+      pa = Pointer(UInt64).new(a.address)
+      pb = Pointer(UInt64).new(b.address)
+      j = 0
+      while j < 5
+        t = (pa[j] ^ pb[j]) & mask
+        pa[j] ^= t
+        pb[j] ^= t
+        j += 1
+      end
+      nil
     end
 
     # Clamp the scalar per RFC 7748 section 5 into a caller-provided buffer, so
@@ -279,6 +320,9 @@ module Age
     # Montgomery ladder scalar multiplication (RFC 7748 section 5): 255 bits,
     # most significant first, with the conditional swap folded into the loop.
     def self.scalarmult(k_bytes : Bytes, u_bytes : Bytes) : Bytes
+      # The ladder reads exactly 32 bytes of u, so a short slice has to be
+      # rejected here rather than read past its end.
+      raise Age::Error.new("X25519 public key must be 32 bytes") if u_bytes.size < 32
       k = StaticArray(UInt8, 32).new(0_u8)
       clamp(k_bytes, k.to_slice)
       x1 = fe_frombytes(u_bytes)
@@ -287,31 +331,42 @@ module Age
       x3 = x1
       z3 = ONE
       swap = 0_u64
+      kp = k.to_unsafe
 
-      254.downto(0) do |t|
-        k_t = ((k[t >> 3] >> (t & 7)) & 1).to_u64
-        swap ^= k_t
-        x2, x3 = fe_cswap(x2, x3, swap)
-        z2, z3 = fe_cswap(z2, z3, swap)
-        swap = k_t
+      # Bits 255 down to 0, one clamped byte at a time. Bit 255 is always 0
+      # after clamping, and a leading zero bit leaves the ladder state alone,
+      # so this is the same as the RFC's 254.downto(0).
+      byte_index = 31
+      while byte_index >= 0
+        byte = kp[byte_index]
+        shift = 7
+        while shift >= 0
+          k_t = ((byte >> shift) & 1).to_u64
+          swap ^= k_t
+          fe_cswap!(pointerof(x2), pointerof(x3), swap)
+          fe_cswap!(pointerof(z2), pointerof(z3), swap)
+          swap = k_t
 
-        a = fe_add(x2, z2)
-        aa = fe_sq(a)
-        b = fe_sub(x2, z2)
-        bb = fe_sq(b)
-        e = fe_sub(aa, bb)
-        c = fe_add(x3, z3)
-        d = fe_sub(x3, z3)
-        da = fe_mul(d, a)
-        cb = fe_mul(c, b)
-        x3 = fe_sq(fe_add(da, cb))
-        z3 = fe_mul(x1, fe_sq(fe_sub(da, cb)))
-        x2 = fe_mul(aa, bb)
-        z2 = fe_mul(e, fe_add(bb, fe_mul121666(e)))
+          a = fe_add(x2, z2)
+          aa = fe_sq(a)
+          b = fe_sub(x2, z2)
+          bb = fe_sq(b)
+          e = fe_sub(aa, bb)
+          c = fe_add(x3, z3)
+          d = fe_sub(x3, z3)
+          da = fe_mul(d, a)
+          cb = fe_mul(c, b)
+          x3 = fe_sq(fe_add(da, cb))
+          z3 = fe_mul(x1, fe_sq(fe_sub(da, cb)))
+          x2 = fe_mul(aa, bb)
+          z2 = fe_mul(e, fe_add(bb, fe_mul121666(e)))
+          shift -= 1
+        end
+        byte_index -= 1
       end
 
-      x2, x3 = fe_cswap(x2, x3, swap)
-      z2, z3 = fe_cswap(z2, z3, swap)
+      fe_cswap!(pointerof(x2), pointerof(x3), swap)
+      fe_cswap!(pointerof(z2), pointerof(z3), swap)
 
       result = fe_tobytes(fe_mul(x2, fe_invert(z2)))
       # The clamped scalar is a private key in the clear; drop it before this

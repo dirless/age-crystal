@@ -106,6 +106,21 @@ describe Age::SHA256 do
     it "rejects a digest buffer that is too small" do
       assert_raises(IndexError) { Age::SHA256::Context.new.final(Bytes.new(Age::SHA256::DIGEST_SIZE - 1)) }
     end
+
+    it "resumes from a saved chaining state" do
+      prefix = Bytes.new(64, 0x61_u8)
+      suffix = Bytes.new(100, 0x62_u8)
+      context = Age::SHA256::Context.new
+      context.update(prefix)
+      saved = context.state
+      context.update(suffix)
+      expected = context.final.hexstring
+
+      resumed = Age::SHA256::Context.new
+      resumed.load_state(saved, 64_u64)
+      resumed.update(suffix)
+      assert_equal expected, resumed.final.hexstring
+    end
   end
 end
 
@@ -155,6 +170,20 @@ describe Age::HMAC do
       end
       assert_equal Age::HMAC.digest(Bytes.new(32, 0x0b_u8), data).hexstring,
         context.final.hexstring
+    end
+
+    it "restarts on the same key after final" do
+      key = Bytes.new(48) { |i| (i * 3 + 1).to_u8! }
+      data = Bytes.new(300) { |i| (i * 7 % 256).to_u8! }
+      context = Age::HMAC::Context.new(key)
+      context.update(data)
+      first = context.final.hexstring
+      assert_equal Age::HMAC.digest(key, data).hexstring, first
+
+      context.reset
+      context.update(data[0, 100])
+      context.update(data[100, 200])
+      assert_equal first, context.final.hexstring
     end
   end
 end
@@ -208,6 +237,18 @@ describe Age::HKDF do
       assert_raises_message(ArgumentError, "exceeds 255 * HashLen") do
         Age::HKDF.sha256(Bytes.new(0), Bytes.new(0), Bytes.new(0), 255 * Age::SHA256::DIGEST_SIZE + 1)
       end
+    end
+
+    it "expands with an info string longer than HashLen" do
+      ikm = Bytes.new(22, 0x0b_u8)
+      salt = "000102030405060708090a0b0c".hexbytes
+      info = Bytes.new(64) { |i| (0xc0 + i).to_u8! }
+      # Cross-checked against a Python HKDF-SHA-256 implementation: an info
+      # this long falls back from the stack buffer to a heap one.
+      assert_equal "3bb7faabca176cd4ef55ebc8be13e27bd80636fb3d35fa5ddf6a4ccf59af83c8" \
+                   "33f20460453d9ea41f43a8595f22fcdcdce6356ef1f30c6b15b97e64ba0d01dd" \
+                   "297185ec3a8f0e709b9300dcde0a9093675e",
+        Age::HKDF.sha256(ikm, salt, info, 82).hexstring
     end
   end
 end

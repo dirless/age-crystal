@@ -107,6 +107,41 @@ describe Age::Armor do
       assert_equal data.hexstring, armor_decode(String.new(armored)).hexstring
     end
 
+    it "survives sizes that fill and cross the reader buffer" do
+      {16_319, 16_380, 16_381, 16_383, 16_384, 32_767, 49_199}.each do |size|
+        data = Random::Secure.random_bytes(size)
+        armored = Age::Armor.encode(data)
+        assert_equal data.hexstring, armor_decode(String.new(armored)).hexstring, "size #{size}"
+      end
+    end
+
+    it "decodes a last line that fills all 64 columns and ends in padding" do
+      # 47 bytes encode to 63 characters plus '=', so the final line is as wide
+      # as a canonical one and has to take the per-line path.
+      {47, 95, 143, 1007}.each do |size|
+        data = Random::Secure.random_bytes(size)
+        armored = String.new(Age::Armor.encode(data))
+        last_body_line = armored.lines(chomp: true)[-2]
+
+        assert_equal Age::Armor::LINE_WIDTH, last_body_line.size, "size #{size}"
+        assert last_body_line.ends_with?('='), "size #{size}"
+        assert_equal data.hexstring, armor_decode(armored).hexstring, "size #{size}"
+      end
+    end
+
+    it "decodes input that arrives in short reads" do
+      data = Random::Secure.random_bytes(40_000)
+      armored = String.new(Age::Armor.encode(data))
+      reader = Age::Armor::Reader.new(TrickleIO.new(armored.to_slice, 7))
+
+      output = IO::Memory.new
+      buffer = Bytes.new(1024)
+      while (n = reader.read(buffer)) > 0
+        output.write(buffer[0, n])
+      end
+      assert_equal data.hexstring, output.to_slice.hexstring
+    end
+
     it "serves reads smaller than one decoded line from a remainder buffer" do
       data = Random::Secure.random_bytes(200)
       armored = String.new(Age::Armor.encode(data))
@@ -211,6 +246,17 @@ describe Age::Armor do
     it "raises on a body line wider than 64 characters" do
       wide = "#{Age::Armor::BEGIN_MARKER}\n#{Base64.strict_encode(Random::Secure.random_bytes(51))}\n#{Age::Armor::END_MARKER}\n"
       assert_raises(Age::Error) { armor_decode(wide) }
+    end
+
+    it "raises on a body line much wider than 64 characters" do
+      wide = "#{Age::Armor::BEGIN_MARKER}\n#{"A" * 200}\n#{Age::Armor::END_MARKER}\n"
+      assert_raises(Age::Error) { armor_decode(wide) }
+    end
+
+    it "skips a leading line longer than the input buffer" do
+      armored = String.new(Age::Armor.encode("long preamble".to_slice))
+      pasted = ("x" * 20_000) + "\n" + armored
+      assert_equal "long preamble", String.new(armor_decode(pasted))
     end
 
     it "raises instead of buffering too much leading text" do

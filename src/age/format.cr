@@ -1,6 +1,69 @@
 require "base64"
 
 module Age
+  # Table driven base64 for writers that encode many short blocks. The stdlib
+  # API allocates a String per call, which is too much garbage for the header
+  # writer and the armor writer; these write into a caller owned buffer instead.
+  #
+  # The encoders write through pointers and do not bounds check, so dst has to
+  # have room for 4 * ((src.size + 2) // 3) bytes past offset.
+  #
+  # It lives here rather than in its own file because every caller already
+  # requires this one.
+  module Base64Codec
+    ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    PAD      = '='.ord.to_u8
+
+    # Encodes src, whose size must be a multiple of 3, into dst at offset,
+    # without padding. Returns the offset just past the last byte written.
+    def self.encode_groups(src : Bytes, dst : Bytes, offset : Int32 = 0) : Int32
+      chars = ALPHABET.to_unsafe
+      source = src.to_unsafe
+      target = dst.to_unsafe + offset
+      index = 0
+      size = src.size
+      while index < size
+        first = source[index]
+        second = source[index + 1]
+        third = source[index + 2]
+        target[0] = chars[first >> 2]
+        target[1] = chars[((first & 0x03) << 4) | (second >> 4)]
+        target[2] = chars[((second & 0x0f) << 2) | (third >> 6)]
+        target[3] = chars[third & 0x3f]
+        target += 4
+        index += 3
+      end
+      offset + size // 3 * 4
+    end
+
+    # Encodes any length of src into dst at offset, padding with '=' as the
+    # stdlib does. Returns the offset just past the last byte written.
+    def self.encode_padded(src : Bytes, dst : Bytes, offset : Int32 = 0) : Int32
+      full = src.size // 3 * 3
+      result = full == 0 ? offset : encode_groups(src[0, full], dst, offset)
+      chars = ALPHABET.to_unsafe
+      target = dst.to_unsafe + result
+      case src.size - full
+      when 1
+        first = src[full]
+        target[0] = chars[first >> 2]
+        target[1] = chars[(first & 0x03) << 4]
+        target[2] = PAD
+        target[3] = PAD
+        result += 4
+      when 2
+        first = src[full]
+        second = src[full + 1]
+        target[0] = chars[first >> 2]
+        target[1] = chars[((first & 0x03) << 4) | (second >> 4)]
+        target[2] = chars[(second & 0x0f) << 2]
+        target[3] = PAD
+        result += 4
+      end
+      result
+    end
+  end
+
   # Serialises and parses the age text header (https://age-encryption.org/v1).
   module Format
     MAGIC = "age-encryption.org/v1"
@@ -21,9 +84,11 @@ module Age
       end
 
       # Write "--- " then compute MAC over everything so far (that is the MAC input).
+      # IO::Memory#to_slice is a view of the buffer, and nothing is written to io
+      # before the digest is complete, so the view stays valid.
       io.print "---"
       hmac_key = HKDF.sha256(file_key, Bytes.new(0), "header".to_slice, 32)
-      mac = HMAC.digest(hmac_key, io.to_s.to_slice)
+      mac = HMAC.digest(hmac_key, io.to_slice)
       io.print " "
       io.puts b64_encode(mac)
 
@@ -68,7 +133,10 @@ module Age
       mac = b64_decode(footer[4..])
 
       # Reconstruct the bytes the MAC was computed over: everything up to and including "--- "
-      header_for_mac = lines[0...i].map { |l| "#{l}\n" }.join + "---"
+      header_for_mac = String.build do |io|
+        i.times { |k| io << lines[k] << '\n' }
+        io << "---"
+      end
 
       {stanzas, mac, header_for_mac}
     end
@@ -120,17 +188,29 @@ module Age
     # Encodes body bytes in 48-byte chunks (= 64 base64 chars/line).
     # Appends an empty line when body.size is divisible by 48 (spec requirement).
     private def self.write_b64_body(io : IO, body : Bytes)
+      line = Bytes.new(48 // 3 * 4 + 1)
       i = 0
       while i < body.size
         chunk_end = {i + 48, body.size}.min
-        io.puts b64_encode(body[i, chunk_end - i])
+        width = Base64Codec.encode_padded(body[i, chunk_end - i], line)
+        # Stanza bodies are canonical unpadded base64; '=' only ever pads the end.
+        while width > 0 && line[width - 1] == Base64Codec::PAD
+          width -= 1
+        end
+        line[width] = 0x0a_u8
+        io.write(line[0, width + 1])
         i = chunk_end
       end
-      io.puts if body.size % 48 == 0
+      io.write_byte 0x0a_u8 if body.size % 48 == 0
     end
 
     def self.b64_encode(data : Bytes) : String
-      Base64.strict_encode(data).rstrip("=")
+      buffer = Bytes.new(data.size * 4 // 3 + 4)
+      width = Base64Codec.encode_padded(data, buffer)
+      while width > 0 && buffer[width - 1] == Base64Codec::PAD
+        width -= 1
+      end
+      String.new(buffer[0, width])
     end
 
     def self.b64_decode(s : String) : Bytes

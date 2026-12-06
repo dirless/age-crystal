@@ -15,8 +15,8 @@ pieces are still deliberate follow-ups.
   private exponent). Proven both ways against `age` 1.2.1 and `ssh-keygen`.
 - Still open: bcrypt_pbkdf, so passphrase-protected private keys are rejected
   (the parser accepts only `cipher "none"` / `KDF "none"`). The RSA CRT
-  parameters are parsed past but not used; decryption is a plain square and
-  multiply with `d`, which is slower but simpler and correct.
+  parameters are used when they validate against the modulus, with a plain
+  constant-time square and multiply as the fallback.
 
 ## 2. Plugin protocol: done
 

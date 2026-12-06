@@ -14,37 +14,42 @@ module Age
     class Context
       @inner : SHA256::Context
       @outer : SHA256::Context
-      # The key padded to one block (or its digest when the key is longer),
-      # kept so `#reset` can re-absorb both pads without the key being passed
-      # in again.
-      @padded_key : StaticArray(UInt8, BLOCK_SIZE)
+      # Chaining values of the two padded keys, so `#reset` is a state restore
+      # rather than two more SHA-256 compressions.
+      @inner_prefix : StaticArray(UInt32, 8)
+      @outer_prefix : StaticArray(UInt32, 8)
 
       def initialize(key : Bytes)
         # RFC 2104 section 2: a key longer than the block is hashed first, a
         # shorter one is zero padded to the block size.
-        @padded_key = StaticArray(UInt8, BLOCK_SIZE).new(0_u8)
+        padded_key = StaticArray(UInt8, BLOCK_SIZE).new(0_u8)
         if key.size > BLOCK_SIZE
-          SHA256.digest(key).copy_to(@padded_key.to_slice)
+          SHA256.digest(key).copy_to(padded_key.to_slice)
         else
-          key.copy_to(@padded_key.to_slice)
+          key.copy_to(padded_key.to_slice)
         end
 
+        # HMAC(K, m) = H((K ^ opad) || H((K ^ ipad) || m)). Each pad is exactly
+        # one block, so absorbing it here compresses it once and leaves the
+        # chaining value this context starts every message from.
+        pad = StaticArray(UInt8, BLOCK_SIZE).new(0_u8)
+        BLOCK_SIZE.times { |i| pad[i] = padded_key[i] ^ 0x36_u8 }
         @inner = SHA256::Context.new
+        @inner.update(pad.to_slice)
+        @inner_prefix = @inner.state
+
+        BLOCK_SIZE.times { |i| pad[i] = padded_key[i] ^ 0x5c_u8 }
         @outer = SHA256::Context.new
+        @outer.update(pad.to_slice)
+        @outer_prefix = @outer.state
+
         reset
       end
 
       # Start a new MAC under the same key.
       def reset : Nil
-        @inner.reset
-        @outer.reset
-
-        # HMAC(K, m) = H((K ^ opad) || H((K ^ ipad) || m))
-        pad = StaticArray(UInt8, BLOCK_SIZE).new(0_u8)
-        BLOCK_SIZE.times { |i| pad[i] = @padded_key[i] ^ 0x36_u8 }
-        @inner.update(pad.to_slice)
-        BLOCK_SIZE.times { |i| pad[i] = @padded_key[i] ^ 0x5c_u8 }
-        @outer.update(pad.to_slice)
+        @inner.load_state(@inner_prefix, BLOCK_SIZE.to_u64)
+        @outer.load_state(@outer_prefix, BLOCK_SIZE.to_u64)
       end
 
       def update(data : Bytes) : Nil
@@ -66,7 +71,7 @@ module Age
       def final(dst : Bytes) : Nil
         # The inner digest is handed to the outer hash without touching the
         # heap: it only ever lives in this stack buffer.
-        inner_digest = StaticArray(UInt8, DIGEST_SIZE).new(0_u8)
+        inner_digest = uninitialized StaticArray(UInt8, DIGEST_SIZE)
         inner = inner_digest.to_slice
         @inner.final(inner)
         @outer.update(inner)

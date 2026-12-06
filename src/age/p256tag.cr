@@ -78,13 +78,17 @@ module Age
   # uncompressed one.
   P256TAG_RECIPIENT_SIZE = 33
   P256TAG_ENC_SIZE       = 65
+  P256TAG_IKM_SIZE       = 69
 
   # Wraps the file key to a P-256 hardware key (age1tag1...).
   class P256TagRecipient < Recipient
     getter public_key : PublicKey
 
-    # 33-byte compressed point, which is what the tag hashes.
+    # 33-byte compressed point, which is what the tag hashes, and its 65-byte
+    # uncompressed form, which HPKE needs.
     @compressed : Bytes
+    @uncompressed : Bytes
+    @recipient_hash : Bytes
 
     def initialize(public_key : PublicKey | String)
       @public_key = public_key.is_a?(String) ? PublicKey.new(public_key) : public_key
@@ -94,16 +98,19 @@ module Age
         raise Error.new("Invalid p256tag recipient public key length")
       end
       # Validate the point now, so a malformed recipient string fails at
-      # construction instead of at the first wrap.
-      Age::P256.decompress(bytes)
+      # construction instead of at the first wrap, and keep the uncompressed
+      # encoding so seal does not decompress it again.
+      @uncompressed = Age::P256.decompress(bytes)
       @compressed = bytes
+      @recipient_hash = SHA256.digest(bytes)[0, P256TAG_TAG_SIZE].dup
     end
 
     def wrap(file_key : Bytes) : Format::Stanza
       raise ArgumentError.new("file key must be #{FILE_KEY_SIZE} bytes") unless file_key.size == FILE_KEY_SIZE
 
-      enc, body = HPKE::P256Suite.seal(@compressed, P256TAG_INFO.to_slice, Bytes.new(0), file_key)
-      tag = P256TagRecipient.tag(enc, @compressed)
+      enc, body = HPKE::P256Suite.seal(
+        @compressed, P256TAG_INFO.to_slice, Bytes.new(0), file_key, @uncompressed)
+      tag = P256TagRecipient.tag_from_hash(enc, @recipient_hash)
       Format::Stanza.new(
         P256TAG_STANZA_TYPE,
         [Format.b64_encode(tag), Format.b64_encode(enc)],
@@ -114,9 +121,18 @@ module Age
     # tag = HKDF-Extract-SHA-256(ikm = enc || SHA-256(recipient)[0, 4],
     #                            salt = "age-encryption.org/p256tag")[0, 4]
     def self.tag(enc : Bytes, compressed_recipient : Bytes) : Bytes
-      ikm = Bytes.new(enc.size + P256TAG_TAG_SIZE)
+      tag_from_hash(enc, SHA256.digest(compressed_recipient)[0, P256TAG_TAG_SIZE])
+    end
+
+    # The tag from an already-hashed recipient, using a stack buffer for the
+    # ikm so the per-stanza path allocates nothing.
+    def self.tag_from_hash(enc : Bytes, recipient_hash : Bytes) : Bytes
+      size = enc.size + recipient_hash.size
+      raise Error.new("p256tag tag input is too long") if size > P256TAG_IKM_SIZE
+      buffer = uninitialized StaticArray(UInt8, P256TAG_IKM_SIZE)
+      ikm = buffer.to_slice[0, size]
       enc.copy_to(ikm)
-      SHA256.digest(compressed_recipient)[0, P256TAG_TAG_SIZE].copy_to(ikm + enc.size)
+      recipient_hash.copy_to(ikm + enc.size)
       begin
         HPKE.extract(P256TAG_INFO.to_slice, ikm)[0, P256TAG_TAG_SIZE]
       ensure
@@ -131,6 +147,8 @@ module Age
 
     @private_key : Bytes
     @compressed : Bytes
+    @uncompressed : Bytes
+    @recipient_hash : Bytes
 
     def initialize(identity : String)
       hrp, bytes = Bech32.decode(identity)
@@ -138,6 +156,8 @@ module Age
       raise Error.new("Invalid identity key length") unless bytes.size == 32
       @private_key = bytes
       @compressed = Age::P256.public_from_private(@private_key)
+      @uncompressed = Age::P256.decompress(@compressed)
+      @recipient_hash = SHA256.digest(@compressed)[0, P256TAG_TAG_SIZE].dup
       @public_key = PublicKey.new(Bech32.encode(P256TAG_RECIPIENT_HRP, @compressed))
     end
 
@@ -163,10 +183,11 @@ module Age
 
         # A stanza addressed to somebody else has a different tag: skip it
         # without ever touching the AEAD.
-        next unless ConstantTime.eq(tag, P256TagRecipient.tag(enc, @compressed))
+        next unless ConstantTime.eq(tag, P256TagRecipient.tag_from_hash(enc, @recipient_hash))
 
         begin
-          return HPKE::P256Suite.open(enc, @private_key, P256TAG_INFO.to_slice, Bytes.new(0), stanza.body)
+          return HPKE::P256Suite.open(
+            enc, @private_key, P256TAG_INFO.to_slice, Bytes.new(0), stanza.body, @uncompressed)
         rescue Error
           # The tag matched but the AEAD did not: this key cannot decrypt this
           # stanza, so a later stanza may still be ours.

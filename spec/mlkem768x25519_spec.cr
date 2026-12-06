@@ -122,6 +122,15 @@ describe Age::MLKEM768X25519Identity do
     assert_equal recipient.public_key.value, identity.public_key.value
   end
 
+  it "returns an equal public key on every call" do
+    identity = Age::MLKEM768X25519Identity.new(MLKEM_EXAMPLE_IDENTITY)
+    first = identity.public_key
+
+    assert_equal MLKEM_EXAMPLE_RECIPIENT, first.value
+    assert_equal first, identity.public_key
+    assert_equal MLKEM_EXAMPLE_RECIPIENT, identity.public_key.value
+  end
+
   it "round trips a file key" do
     identity, recipient = mlkem_keypair
     file_key = Random::Secure.random_bytes(Age::FILE_KEY_SIZE)

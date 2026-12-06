@@ -148,9 +148,38 @@ describe Age::Format do
     end
   end
 
+  describe ".b64_encode" do
+    it "matches the stdlib encoding with the padding stripped" do
+      (0..80).each do |size|
+        data = Random::Secure.random_bytes(size)
+        assert_equal Base64.strict_encode(data).rstrip('='), Age::Format.b64_encode(data), "size #{size}"
+      end
+    end
+
+    it "encodes an empty body as an empty string" do
+      assert_equal "", Age::Format.b64_encode(Bytes.empty)
+    end
+  end
+
   describe ".b64_decode" do
     it "wraps Base64 errors in Age::Error" do
       assert_raises(Age::Error) { Age::Format.b64_decode("????") }
+    end
+  end
+
+  describe "MAC input reconstruction" do
+    it "returns exactly the bytes write_header signed" do
+      stanzas = [
+        Age::Format::Stanza.new("X25519", ["arg1"], Bytes.new(32, 0x11_u8)),
+        Age::Format::Stanza.new("scrypt", ["salt", "8"], Bytes.new(48, 0x22_u8)),
+      ]
+      header = Age::Format.write_header(stanzas, Bytes.new(16, 0x03_u8))
+      header_str, _ = Age::Format.split(header.to_slice)
+      _, _, header_for_mac = Age::Format.parse_header(header_str)
+
+      footer = header_str.index("---") || raise "no footer"
+      assert_equal header_str[0, footer + 3], header_for_mac
+      assert_equal header_for_mac.bytesize, header_for_mac.to_slice.size
     end
   end
 end

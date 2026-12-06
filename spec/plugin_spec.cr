@@ -52,6 +52,27 @@ private def write_stub(
   {script_path, capture_path}
 end
 
+# Hands out at most `@step` bytes per read, so a line has to survive being
+# buffered in pieces.
+private class TrickleMessageIO < IO
+  def initialize(@data : Bytes, @step : Int32)
+    @pos = 0
+  end
+
+  def read(slice : Bytes) : Int32
+    return 0 if @pos >= @data.size
+
+    count = Math.min(Math.min(@step, slice.size), @data.size - @pos)
+    @data[@pos, count].copy_to(slice)
+    @pos += count
+    count
+  end
+
+  def write(slice : Bytes) : NoReturn
+    raise IO::Error.new "read only"
+  end
+end
+
 private def reply(*messages : Age::Plugin::Message) : Bytes
   all = messages.to_a
   all << Age::Plugin::Message.new("done") unless all.last?.try(&.type) == "done"
@@ -185,6 +206,32 @@ describe Age::Plugin do
       oversized = "-> x\n#{"A" * 64}\n#{"A" * 64}\n\n"
       reader = Age::Plugin::Reader.new(IO::Memory.new(oversized), max_message: 64)
       assert_raises(Age::Error) { reader.read_message }
+    end
+
+    it "decodes a multi-line body" do
+      body = Bytes.new(100, 9_u8)
+      assert_equal body, decode_one(Age::Plugin::Framing.encode("x", body: body)).body
+    end
+
+    it "decodes a body line that carries only padding bits" do
+      # "AA" is the canonical two-character encoding of one zero byte, and "AAA"
+      # the canonical three-character encoding of two.
+      assert_equal Bytes.new(1, 0_u8), decode_one("-> x\nAA\n").body
+      assert_equal Bytes.new(2, 0_u8), decode_one("-> x\nAAA\n").body
+    end
+
+    it "rejects a body line with padding in the middle" do
+      assert_raises(Age::Error) { decode_one("-> x\nAA==AAAA\n") }
+    end
+
+    it "decodes a header line delivered in short reads" do
+      arg = "a" * 10_000
+      message = Age::Plugin::Reader.new(
+        TrickleMessageIO.new(Age::Plugin::Framing.encode("x", [arg]).to_slice, 512)
+      ).read_message
+
+      assert_equal "x", message.type
+      assert_equal [arg], message.args
     end
 
     it "rejects a header line larger than the line cap" do

@@ -49,6 +49,12 @@ module Age
     def initialize(@public_key : PublicKey, @secret_key : SecretKey)
     end
 
+    # Builds the pair from a secret key, deriving the public key once here so
+    # that callers holding a Keypair never derive it again.
+    def initialize(@secret_key : SecretKey)
+      @public_key = @secret_key.public_key
+    end
+
     def to_s(io : IO)
       io << "Age::Keypair(" << @public_key << ')'
     end

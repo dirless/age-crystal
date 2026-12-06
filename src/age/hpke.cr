@@ -298,27 +298,27 @@ module Age
       # With an explicit *ephemeral_private* the encapsulation is deterministic,
       # which is how the RFC test vectors are reproduced; the one-argument form
       # draws a fresh key pair from the CSPRNG.
-      def self.encap(recipient : Bytes, ephemeral_private : Bytes? = nil) : {Bytes, Bytes}
+      def self.encap(recipient : Bytes, ephemeral_private : Bytes? = nil,
+                     pk_recipient : Bytes? = nil) : {Bytes, Bytes}
         # pkR is deserialized to a point and serialised again uncompressed, as
-        # RFC 9180 section 7.1.1 requires for SerializePublicKey.
-        pk_recipient = Age::P256.decompress(recipient)
+        # RFC 9180 section 7.1.1 requires for SerializePublicKey. A caller that
+        # already holds that encoding passes it in and skips the repeat.
+        pk = pk_recipient || Age::P256.decompress(recipient)
 
         generated = ephemeral_private.nil?
         private_key : Bytes
-        public_key : Bytes
+        enc : Bytes
         if ephemeral = ephemeral_private
           private_key = ephemeral
-          public_key = Age::P256.public_from_private(ephemeral)
+          enc = Age::P256.uncompressed_from_private(ephemeral)
         else
-          private_key, public_key = Age::P256.generate_keypair
+          private_key, enc = Age::P256.generate_keypair_uncompressed
         end
-
-        enc = Age::P256.decompress(public_key)
         raise Error.new("HPKE P-256 encapsulated key must be #{NENC} bytes") unless enc.size == NENC
 
-        dh = Age::P256.shared_secret(private_key, pk_recipient)
+        dh = Age::P256.shared_secret(private_key, pk)
         begin
-          shared_secret = extract_and_expand(dh, HPKE.concat(enc, pk_recipient))
+          shared_secret = extract_and_expand(dh, HPKE.concat(enc, pk))
           {shared_secret, enc}
         ensure
           # Only wipe the ephemeral scalar when this call generated it; an
@@ -328,16 +328,19 @@ module Age
       end
 
       # Decap, RFC 9180 section 4.1.
-      def self.decap(enc : Bytes, private_key : Bytes) : Bytes
+      def self.decap(enc : Bytes, private_key : Bytes, pk_recipient : Bytes? = nil) : Bytes
         unless enc.size == NENC
           raise Error.new("HPKE P-256 encapsulated key must be #{NENC} bytes")
         end
         # DeserializePublicKey validates the point; the encoded form is kept
         # byte for byte because it is part of the KEM context.
         pk_ephemeral = Age::P256.decompress(enc)
-        pk_recipient = Age::P256.decompress(Age::P256.public_from_private(private_key))
+        # A caller whose private key never changes hands the uncompressed
+        # recipient encoding in, which saves a scalar multiplication and a
+        # decompression on every decapsulation.
+        pk = pk_recipient || Age::P256.decompress(Age::P256.public_from_private(private_key))
         dh = Age::P256.shared_secret(private_key, pk_ephemeral)
-        extract_and_expand(dh, HPKE.concat(enc, pk_recipient))
+        extract_and_expand(dh, HPKE.concat(enc, pk))
       end
 
       # DeriveKeyPair, RFC 9180 section 7.1.3: rejection sampling over the
@@ -367,8 +370,9 @@ module Age
       end
 
       # SealBase (RFC 9180 section 6.1) for this ciphersuite.
-      def self.seal(recipient : Bytes, info : Bytes, aad : Bytes, plaintext : Bytes) : {Bytes, Bytes}
-        shared_secret, enc = encap(recipient)
+      def self.seal(recipient : Bytes, info : Bytes, aad : Bytes, plaintext : Bytes,
+                    pk_recipient : Bytes? = nil) : {Bytes, Bytes}
+        shared_secret, enc = encap(recipient, nil, pk_recipient)
         begin
           {enc, HPKE.key_schedule(suite_id, shared_secret, info).seal(aad, plaintext)}
         ensure
@@ -377,8 +381,9 @@ module Age
       end
 
       # OpenBase (RFC 9180 section 6.1) for this ciphersuite.
-      def self.open(enc : Bytes, private_key : Bytes, info : Bytes, aad : Bytes, ciphertext : Bytes) : Bytes
-        shared_secret = decap(enc, private_key)
+      def self.open(enc : Bytes, private_key : Bytes, info : Bytes, aad : Bytes, ciphertext : Bytes,
+                    pk_recipient : Bytes? = nil) : Bytes
+        shared_secret = decap(enc, private_key, pk_recipient)
         begin
           HPKE.key_schedule(suite_id, shared_secret, info).open(aad, ciphertext)
         ensure

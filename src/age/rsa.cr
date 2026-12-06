@@ -28,6 +28,18 @@ module Age
     MIN_BITS =  512
     MAX_BITS = 8192
 
+    # Chinese remainder parameters of an RSA private key: the two primes and
+    # iqmp = q^-1 mod p, in SSH mpint byte form. Decryption uses them to run
+    # two half-size exponentiations instead of one full-size one.
+    struct CrtParameters
+      getter p : Bytes
+      getter q : Bytes
+      getter iqmp : Bytes
+
+      def initialize(@p : Bytes, @q : Bytes, @iqmp : Bytes)
+      end
+    end
+
     # RSAES-OAEP encryption, RFC 8017 section 7.1.1, with SHA-256.
     #
     # *modulus* and *exponent* are the SSH mpint values as big-endian bytes,
@@ -106,6 +118,7 @@ module Age
       private_exponent : Bytes,
       ciphertext : Bytes,
       label : String,
+      crt : CrtParameters? = nil,
     ) : Bytes
       n_bytes = trim(modulus)
       d_bytes = trim(private_exponent)
@@ -131,7 +144,20 @@ module Age
         # modulus can only come from a corrupted or hostile stanza.
         raise Error.new("RSA ciphertext is out of range") if compare_limbs(c, n) >= 0
 
-        m = mod_pow(c, d_bytes, n)
+        # The CRT hint is only used when it provably describes this modulus.
+        # Exporters disagree about iqmp (q^-1 mod p) versus p^-1 mod q and
+        # sometimes swap the primes, and a wrong hint would turn a valid key
+        # into a misleading OAEP failure, so an inconsistent hint falls back to
+        # the plain private exponentiation.
+        m = if parameters = crt
+              if crt_matches?(n, parameters)
+                crt_mod_pow(c, d_bytes, n, parameters)
+              else
+                mod_pow_secret(c, d_bytes, n)
+              end
+            else
+              mod_pow_secret(c, d_bytes, n)
+            end
         begin
           em = to_bytes(m, k)
         ensure
@@ -166,9 +192,11 @@ module Age
       masked_seed = em[1, HASH_LEN]
       masked_db = em[1 + HASH_LEN, k - 1 - HASH_LEN]
 
-      seed_mask = mgf1(masked_db, HASH_LEN)
+      seed_mask = Bytes.new(HASH_LEN)
+      mgf1(masked_db, seed_mask)
       seed = xor(masked_seed, seed_mask)
-      db_mask = mgf1(seed, masked_db.size)
+      db_mask = Bytes.new(masked_db.size)
+      mgf1(seed, db_mask)
       db = xor(masked_db, db_mask)
 
       begin
@@ -202,9 +230,11 @@ module Age
       db[db.size - message.size - 1] = 1_u8
       message.copy_to(db + (db.size - message.size))
 
-      db_mask = mgf1(seed, db.size)
+      db_mask = Bytes.new(db.size)
+      mgf1(seed, db_mask)
       masked_db = xor(db, db_mask)
-      seed_mask = mgf1(masked_db, HASH_LEN)
+      seed_mask = Bytes.new(HASH_LEN)
+      mgf1(masked_db, seed_mask)
       masked_seed = xor(seed, seed_mask)
 
       em = Bytes.new(k)
@@ -215,24 +245,36 @@ module Age
     end
 
     # MGF1 with SHA-256 (RFC 8017 appendix B.2.1): the hash of seed ||
-    # INT_32_BE(counter) for consecutive counters, truncated to *length*.
-    private def self.mgf1(seed : Bytes, length : Int32) : Bytes
-      output = Bytes.new(length)
-      # One input buffer for every block: only the counter changes.
-      input = Bytes.new(seed.size + 4)
-      seed.copy_to(input)
-
+    # INT_32_BE(counter) for consecutive counters, written into *output*. The
+    # seed is absorbed into a context once and cloned per block, so the seed is
+    # not re-hashed and the digest goes straight into the caller's buffer.
+    private def self.mgf1(seed : Bytes, output : Bytes) : Nil
+      base = SHA256::Context.new
+      base.update(seed)
       counter = 0_u32
       offset = 0
-      while offset < length
-        IO::ByteFormat::BigEndian.encode(counter, input[seed.size, 4])
-        digest = SHA256.digest(input)
-        take = Math.min(HASH_LEN, length - offset)
-        digest[0, take].copy_to(output + offset)
+      counter_bytes = StaticArray(UInt8, 4).new(0_u8)
+      full_block = StaticArray(UInt8, 32).new(0_u8)
+
+      while offset < output.size
+        counter_bytes[0] = (counter >> 24).to_u8!
+        counter_bytes[1] = (counter >> 16).to_u8!
+        counter_bytes[2] = (counter >> 8).to_u8!
+        counter_bytes[3] = counter.to_u8!
+        context = base.dup
+        context.update(counter_bytes.to_slice)
+
+        take = Math.min(HASH_LEN, output.size - offset)
+        if take == HASH_LEN
+          context.final(output[offset, HASH_LEN])
+        else
+          context.final(full_block.to_slice)
+          full_block.to_slice[0, take].copy_to(output + offset)
+        end
         offset += take
         counter &+= 1
       end
-      output
+      nil
     end
 
     private def self.xor(a : Bytes, b : Bytes) : Bytes
@@ -241,28 +283,47 @@ module Age
       result
     end
 
-    # base^exponent mod n, both ends of the exponentiation in plain form.
-    # RFC 8017 section 5.2.2, as a left-to-right square and multiply.
+    # Largest modulus this module accepts as limbs: 8192 bits / 32.
+    private MAX_LIMBS     = 256
+    private SCRATCH_LIMBS = 258
+
+    # base^exponent mod n for a public exponent, both ends in plain form.
+    # RFC 8017 section 5.2.2, as a left-to-right square and multiply. The
+    # branches follow the exponent bits, which is safe because the encryption
+    # exponent is public.
     private def self.mod_pow(base : Array(UInt32), exponent : Bytes, n : Array(UInt32)) : Array(UInt32)
       len = n.size
       n0inv = mont_n0inv(n[0])
       r, r2 = mont_r_and_r2(n)
-      one = Array(UInt32).new(len, 0_u32)
-      one[0] = 1_u32
+      n_s = limb_slice(n)
+      scratch = StaticArray(UInt32, SCRATCH_LIMBS).new(0_u32)
+      t = scratch.to_slice[0, len + 2]
 
       # Montgomery form of base, then square and multiply on the exponent bits.
-      factor = mont_mul(base, r2, n, n0inv)
-      result = r
+      factor = Array(UInt32).new(len, 0_u32)
+      tmp = Array(UInt32).new(len, 0_u32)
+      mont_mul(limb_slice(base), limb_slice(r2), n_s, n0inv, t, limb_slice(factor))
+      result = r.dup
       started = false
       exponent.each do |byte|
         shift = 7
         while shift >= 0
           bit = (byte >> shift) & 1_u8
           if started
-            result = mont_mul(result, result, n, n0inv)
-            result = mont_mul(result, factor, n, n0inv) if bit == 1
+            mont_mul(limb_slice(result), limb_slice(result), n_s, n0inv, t, limb_slice(tmp))
+            result, tmp = tmp, result
+            if bit == 1
+              mont_mul(limb_slice(result), limb_slice(factor), n_s, n0inv, t, limb_slice(tmp))
+              result, tmp = tmp, result
+            end
           elsif bit == 1
-            result = factor
+            # Copy rather than alias, so the later result/tmp swap never
+            # overwrites the factor buffer.
+            i = 0
+            while i < len
+              result[i] = factor[i]
+              i += 1
+            end
             started = true
           end
           shift -= 1
@@ -270,13 +331,409 @@ module Age
       end
 
       # Back to plain form: multiplying by 1 drops the R^-1 factor.
-      plain = mont_mul(result, one, n, n0inv)
+      one = Array(UInt32).new(len, 0_u32)
+      one[0] = 1_u32
+      plain = Array(UInt32).new(len, 0_u32)
+      mont_mul(limb_slice(result), limb_slice(one), n_s, n0inv, t, limb_slice(plain))
       wipe(r)
       wipe(r2)
       wipe(factor)
       wipe(result)
+      wipe(tmp)
       wipe(one)
+      Secure.zeroize(scratch.to_slice)
       plain
+    end
+
+    # All-ones when *a* equals *b*, all-zeros otherwise, without a branch.
+    private def self.eq_mask(a : UInt32, b : UInt32) : UInt32
+      d = a ^ b
+      nz = (d | (0_u32 &- d)) >> 31
+      0_u32 &- (1_u32 &- nz)
+    end
+
+    # A Slice over the storage of a limb array, for the pointer-based mont_mul.
+    private def self.limb_slice(a : Array(UInt32)) : Slice(UInt32)
+      Slice.new(a.to_unsafe, a.size)
+    end
+
+    # base^exponent mod n for a secret exponent. A fixed 4-bit window over the
+    # full modulus width runs the same squarings and multiplications whatever
+    # the exponent is, the table lookup reads every entry through a mask, and
+    # the final reduction is a masked select, so no branch depends on d.
+    private def self.mod_pow_secret(base : Array(UInt32), exponent : Bytes, n : Array(UInt32),
+                                    windows : Int32? = nil) : Array(UInt32)
+      len = n.size
+      window_count = windows || (len * 8)
+      n0inv = mont_n0inv(n[0])
+      r, r2 = mont_r_and_r2(n)
+      n_s = limb_slice(n)
+      scratch = StaticArray(UInt32, SCRATCH_LIMBS).new(0_u32)
+      t = scratch.to_slice[0, len + 2]
+
+      # Left-pad the exponent to the full width the window loop reads so it is
+      # the same for every key and never reveals the exponent's bit length.
+      exp_bytes = (window_count + 1) // 2
+      raise Error.new("RSA private exponent is larger than its modulus") if exponent.size > exp_bytes
+      padded = Bytes.new(exp_bytes)
+      exponent.copy_to(padded + (exp_bytes - exponent.size))
+
+      # 16-entry table of factor^i in Montgomery form.
+      table = Array(Array(UInt32)).new(16)
+      factor = Array(UInt32).new(len, 0_u32)
+      mont_mul(limb_slice(base), limb_slice(r2), n_s, n0inv, t, limb_slice(factor))
+      table << r.dup
+      table << factor.dup
+      index = 2
+      while index < 16
+        slot = Array(UInt32).new(len, 0_u32)
+        mont_mul(limb_slice(table[index - 1]), limb_slice(factor), n_s, n0inv, t, limb_slice(slot))
+        table << slot
+        index += 1
+      end
+
+      result = r.dup
+      tmp = Array(UInt32).new(len, 0_u32)
+      selected = Array(UInt32).new(len, 0_u32)
+
+      window = 0
+      while window < window_count
+        byte = padded[window >> 1]
+        digit = (window & 1) == 0 ? (byte >> 4) : (byte & 0x0F_u8)
+
+        4.times do
+          mont_mul(limb_slice(result), limb_slice(result), n_s, n0inv, t, limb_slice(tmp))
+          result, tmp = tmp, result
+        end
+
+        # Read all 16 entries and keep the one that matches, with no branch.
+        i = 0
+        while i < len
+          selected[i] = 0_u32
+          i += 1
+        end
+        candidate = 0
+        while candidate < 16
+          mask = eq_mask(candidate.to_u32, digit.to_u32)
+          i = 0
+          while i < len
+            selected[i] = (selected[i] & ~mask) | (table[candidate][i] & mask)
+            i += 1
+          end
+          candidate += 1
+        end
+
+        mont_mul(limb_slice(result), limb_slice(selected), n_s, n0inv, t, limb_slice(tmp))
+        result, tmp = tmp, result
+        window += 1
+      end
+
+      # Back to plain form: multiplying by 1 drops the R^-1 factor.
+      one = Array(UInt32).new(len, 0_u32)
+      one[0] = 1_u32
+      plain = Array(UInt32).new(len, 0_u32)
+      mont_mul(limb_slice(result), limb_slice(one), n_s, n0inv, t, limb_slice(plain))
+
+      wipe(r)
+      wipe(r2)
+      wipe(factor)
+      wipe(result)
+      wipe(tmp)
+      wipe(selected)
+      wipe(one)
+      table.each { |memo| wipe(memo) }
+      Secure.zeroize(padded)
+      Secure.zeroize(scratch.to_slice)
+      plain
+    end
+
+    # Whether a CRT hint really belongs to *n*: the primes multiply back to the
+    # modulus and iqmp is q^-1 mod p, not the p^-1 mod q that some exporters
+    # write. Every loop has a fixed length, so the check does not branch on the
+    # secret primes.
+    private def self.crt_matches?(n : Array(UInt32), crt : CrtParameters) : Bool
+      p_bytes = trim(crt.p)
+      q_bytes = trim(crt.q)
+      iqmp_bytes = trim(crt.iqmp)
+      len = n.size
+      len_p = (p_bytes.size + 3) // 4
+      len_q = (q_bytes.size + 3) // 4
+      return false unless crt_shapes_ok?(p_bytes, q_bytes, iqmp_bytes, len, len_p, len_q)
+
+      p = to_limbs(p_bytes, len_p)
+      q = to_limbs(q_bytes, len_q)
+      begin
+        return false unless p[0].odd? && q[0].odd?
+        return false unless primes_match?(p, q, n)
+        return false unless iqmp_matches?(p, q, iqmp_bytes)
+      ensure
+        wipe(p)
+        wipe(q)
+      end
+      true
+    end
+
+    # The cheap shape checks that keep the arithmetic below in bounds: non-empty
+    # parts, primes no wider than the modulus, and an iqmp that fits in the
+    # prime it belongs to.
+    private def self.crt_shapes_ok?(p_bytes : Bytes, q_bytes : Bytes, iqmp_bytes : Bytes,
+                                    len : Int32, len_p : Int32, len_q : Int32) : Bool
+      return false if p_bytes.empty? || q_bytes.empty? || iqmp_bytes.empty?
+      return false if len_p > len || len_q > len || len_p + len_q > len + 1
+      return false if iqmp_bytes.size > len_p * 4
+      true
+    end
+
+    # Whether the two primes multiply back to *n*.
+    private def self.primes_match?(p : Array(UInt32), q : Array(UInt32), n : Array(UInt32)) : Bool
+      product = mul_limbs(p, q)
+      result = product_matches?(product, n)
+      wipe(product)
+      result
+    end
+
+    # Whether q * iqmp is 1 modulo p, which is the only reading of iqmp that
+    # makes the recombination step below correct.
+    private def self.iqmp_matches?(p : Array(UInt32), q : Array(UInt32), iqmp_bytes : Bytes) : Bool
+      iqmp = to_limbs(iqmp_bytes, p.size)
+      begin
+        return false if compare_limbs(iqmp, p) >= 0
+        wide = mul_limbs(q, iqmp)
+        begin
+          residue = reduce_mod(wide, p)
+        ensure
+          wipe(wide)
+        end
+        begin
+          return false unless residue[0] == 1_u32
+          i = 1
+          while i < residue.size
+            return false unless residue[i] == 0_u32
+            i += 1
+          end
+        ensure
+          wipe(residue)
+        end
+      ensure
+        wipe(iqmp)
+      end
+      true
+    end
+
+    # True when the wide product of the two CRT primes equals *n*.
+    private def self.product_matches?(product : Array(UInt32), n : Array(UInt32)) : Bool
+      i = 0
+      while i < n.size
+        value = i < product.size ? product[i] : 0_u32
+        return false unless value == n[i]
+        i += 1
+      end
+      while i < product.size
+        return false unless product[i] == 0_u32
+        i += 1
+      end
+      true
+    end
+
+    # Full schoolbook product of two limb arrays, as wide as both together.
+    private def self.mul_limbs(a : Array(UInt32), b : Array(UInt32)) : Array(UInt32)
+      product = Array(UInt32).new(a.size + b.size, 0_u32)
+      i = 0
+      while i < a.size
+        carry = 0_u64
+        ai = a[i].to_u64
+        j = 0
+        while j < b.size
+          sum = product[i + j].to_u64 &+ ai &* b[j].to_u64 &+ carry
+          product[i + j] = lo32(sum)
+          carry = sum >> 32
+          j += 1
+        end
+        product[i + b.size] = product[i + b.size] &+ carry.to_u32!
+        i += 1
+      end
+      product
+    end
+
+    # c^d mod n through the Chinese remainder theorem. Two exponentiations with
+    # half-size moduli do about half the work of one full-size exponentiation,
+    # and the recombination m = mq + q * ((mp - mq) * iqmp mod p) is a handful
+    # of Montgomery multiplications. The reductions and the subtractive step use
+    # masked selects so they do not branch on the secret primes.
+    private def self.crt_mod_pow(c : Array(UInt32), exponent : Bytes, n : Array(UInt32),
+                                 crt : CrtParameters) : Array(UInt32)
+      p_bytes = trim(crt.p)
+      q_bytes = trim(crt.q)
+      iqmp_bytes = trim(crt.iqmp)
+      raise Error.new("RSA CRT parameters are empty") if p_bytes.empty? || q_bytes.empty? || iqmp_bytes.empty?
+      len_p = (p_bytes.size + 3) // 4
+      len_q = (q_bytes.size + 3) // 4
+      p = to_limbs(p_bytes, len_p)
+      q = to_limbs(q_bytes, len_q)
+      raise Error.new("RSA prime factor must be odd") unless p[0].odd? && q[0].odd?
+
+      windows = n.size * 8
+      cp = reduce_mod(c, p)
+      cq = reduce_mod(c, q)
+      mp = mod_pow_secret(cp, exponent, p, windows)
+      mq = mod_pow_secret(cq, exponent, q, windows)
+
+      n0inv = mont_n0inv(p[0])
+      rp, r2p = mont_r_and_r2(p)
+      scratch = StaticArray(UInt32, SCRATCH_LIMBS).new(0_u32)
+      t = scratch.to_slice[0, len_p + 2]
+      p_s = limb_slice(p)
+      mq_p = reduce_mod(mq, p)
+      diff = mod_sub(mp, mq_p, p)
+      iqmp_p = to_limbs(iqmp_bytes, len_p)
+      diff_m = Array(UInt32).new(len_p, 0_u32)
+      iq_m = Array(UInt32).new(len_p, 0_u32)
+      prod_m = Array(UInt32).new(len_p, 0_u32)
+      one = Array(UInt32).new(len_p, 0_u32)
+      one[0] = 1_u32
+      h = Array(UInt32).new(len_p, 0_u32)
+      mont_mul(limb_slice(diff), limb_slice(r2p), p_s, n0inv, t, limb_slice(diff_m))
+      mont_mul(limb_slice(iqmp_p), limb_slice(r2p), p_s, n0inv, t, limb_slice(iq_m))
+      mont_mul(limb_slice(diff_m), limb_slice(iq_m), p_s, n0inv, t, limb_slice(prod_m))
+      mont_mul(limb_slice(prod_m), limb_slice(one), p_s, n0inv, t, limb_slice(h))
+
+      result = recombine(mq, h, q, n.size)
+      wipe(p)
+      wipe(q)
+      wipe(cp)
+      wipe(cq)
+      wipe(mp)
+      wipe(mq)
+      wipe(mq_p)
+      wipe(diff)
+      wipe(iqmp_p)
+      wipe(diff_m)
+      wipe(iq_m)
+      wipe(prod_m)
+      wipe(one)
+      wipe(h)
+      wipe(rp)
+      wipe(r2p)
+      Secure.zeroize(scratch.to_slice)
+      result
+    end
+
+    # a - b mod m for a, b < m, adding m back under a mask when it borrowed.
+    private def self.mod_sub(a : Array(UInt32), b : Array(UInt32), m : Array(UInt32)) : Array(UInt32)
+      len = m.size
+      diff = Array(UInt32).new(len, 0_u32)
+      borrow = 0_u64
+      i = 0
+      while i < len
+        d = a[i].to_u64 &- b[i].to_u64 &- borrow
+        diff[i] = lo32(d)
+        borrow = (d >> 32) & 1_u64
+        i += 1
+      end
+      mask = 0_u32 &- borrow.to_u32
+      carry = 0_u64
+      i = 0
+      while i < len
+        v = diff[i].to_u64 &+ (m[i] & mask).to_u64 &+ carry
+        diff[i] = lo32(v)
+        carry = v >> 32
+        i += 1
+      end
+      diff
+    end
+
+    # c mod m for a c wider than m, by a fixed-length shift-and-subtract. The
+    # subtraction is a masked select, so the running time does not depend on c
+    # or m.
+    private def self.reduce_mod(c : Array(UInt32), m : Array(UInt32)) : Array(UInt32)
+      len = m.size
+      rem = Array(UInt32).new(len + 1, 0_u32)
+      diff = Array(UInt32).new(len + 1, 0_u32)
+      bit = c.size * 32 - 1
+      while bit >= 0
+        carry = (c[bit >> 5] >> (bit & 31)) & 1_u32
+        i = 0
+        while i <= len
+          nxt = rem[i] >> 31
+          rem[i] = (rem[i] << 1) | carry
+          carry = nxt
+          i += 1
+        end
+
+        borrow = 0_u64
+        i = 0
+        while i <= len
+          sub = i < len ? m[i].to_u64 : 0_u64
+          d = rem[i].to_u64 &- sub &- borrow
+          diff[i] = lo32(d)
+          borrow = (d >> 32) & 1_u64
+          i += 1
+        end
+        mask = 0_u32 &- (1_u32 &- borrow.to_u32)
+        i = 0
+        while i <= len
+          rem[i] = (diff[i] & mask) | (rem[i] & ~mask)
+          i += 1
+        end
+        bit -= 1
+      end
+
+      result = Array(UInt32).new(len, 0_u32)
+      i = 0
+      while i < len
+        result[i] = rem[i]
+        i += 1
+      end
+      wipe(rem)
+      wipe(diff)
+      result
+    end
+
+    # m = mq + q * h truncated to *len* limbs.
+    private def self.recombine(mq : Array(UInt32), h : Array(UInt32), q : Array(UInt32),
+                               len : Int32) : Array(UInt32)
+      acc = Array(UInt32).new(len + 2, 0_u32)
+      i = 0
+      while i < h.size
+        carry = 0_u64
+        hi = h[i].to_u64
+        j = 0
+        while j < q.size
+          sum = acc[i + j].to_u64 &+ hi &* q[j].to_u64 &+ carry
+          acc[i + j] = lo32(sum)
+          carry = sum >> 32
+          j += 1
+        end
+        target = i + q.size
+        v = acc[target].to_u64 &+ carry
+        acc[target] = lo32(v)
+        acc[target + 1] = acc[target + 1] &+ lo32(v >> 32)
+        i += 1
+      end
+
+      carry = 0_u64
+      i = 0
+      while i < mq.size
+        v = acc[i].to_u64 &+ mq[i].to_u64 &+ carry
+        acc[i] = lo32(v)
+        carry = v >> 32
+        i += 1
+      end
+      while i < acc.size
+        v = acc[i].to_u64 &+ carry
+        acc[i] = lo32(v)
+        carry = v >> 32
+        i += 1
+      end
+
+      result = Array(UInt32).new(len, 0_u32)
+      i = 0
+      while i < len
+        result[i] = acc[i]
+        i += 1
+      end
+      wipe(acc)
+      result
     end
 
     # R mod n and R^2 mod n with R = 2^(32 * len). R^2 comes from doubling R
@@ -342,83 +799,140 @@ module Age
       0_u32 &- inverse
     end
 
-    # CIOS Montgomery multiplication (HAC 14.36): returns a * b * R^-1 mod n,
-    # already reduced. Requires a, b < n, which the callers keep. The running
-    # total has two spare limbs and never needs a division.
+    # CIOS Montgomery multiplication (HAC 14.36): writes a * b * R^-1 mod n to
+    # *out*, already reduced. Requires a, b < n, which the callers keep. *t* is
+    # caller scratch of len + 2 limbs, so nothing here allocates, and the final
+    # reduction is a masked select rather than a branch on the result.
     private def self.mont_mul(
-      a : Array(UInt32),
-      b : Array(UInt32),
-      n : Array(UInt32),
+      a : Slice(UInt32),
+      b : Slice(UInt32),
+      n : Slice(UInt32),
       n0inv : UInt32,
-    ) : Array(UInt32)
+      t : Slice(UInt32),
+      dst : Slice(UInt32),
+    ) : Nil
       len = n.size
-      t = Array(UInt32).new(len + 2, 0_u32)
+      ap = a.to_unsafe
+      bp = b.to_unsafe
+      np = n.to_unsafe
+      tp = t.to_unsafe
+      op = dst.to_unsafe
+
+      i = 0
+      while i <= len + 1
+        tp[i] = 0_u32
+        i += 1
+      end
 
       i = 0
       while i < len
         # t += a * b[i]
         carry = 0_u64
-        bi = b[i].to_u64
+        bi = bp[i].to_u64
         j = 0
         while j < len
-          sum = t[j].to_u64 &+ a[j].to_u64 &* bi &+ carry
-          t[j] = lo32(sum)
+          sum = tp[j].to_u64 &+ ap[j].to_u64 &* bi &+ carry
+          tp[j] = lo32(sum)
           carry = sum >> 32
           j += 1
         end
-        sum = t[len].to_u64 &+ carry
-        t[len] = lo32(sum)
-        t[len + 1] = t[len + 1] &+ lo32(sum >> 32)
+        sum = tp[len].to_u64 &+ carry
+        tp[len] = lo32(sum)
+        tp[len + 1] = tp[len + 1] &+ lo32(sum >> 32)
 
         # m = t * n0inv mod 2^32 makes the low limb zero, so t + m * n can be
         # shifted down a limb.
-        m = t[0] &* n0inv
-        sum = t[0].to_u64 &+ m.to_u64 &* n[0].to_u64
+        m = tp[0] &* n0inv
+        sum = tp[0].to_u64 &+ m.to_u64 &* np[0].to_u64
         carry = sum >> 32
         j = 1
         while j < len
-          sum = t[j].to_u64 &+ m.to_u64 &* n[j].to_u64 &+ carry
-          t[j - 1] = lo32(sum)
+          sum = tp[j].to_u64 &+ m.to_u64 &* np[j].to_u64 &+ carry
+          tp[j - 1] = lo32(sum)
           carry = sum >> 32
           j += 1
         end
-        sum = t[len].to_u64 &+ carry
-        t[len - 1] = lo32(sum)
-        t[len] = t[len + 1] &+ lo32(sum >> 32)
-        t[len + 1] = 0_u32
+        sum = tp[len].to_u64 &+ carry
+        tp[len - 1] = lo32(sum)
+        tp[len] = tp[len + 1] &+ lo32(sum >> 32)
+        tp[len + 1] = 0_u32
         i += 1
       end
 
       # The result is below 2n, so one conditional subtraction finishes it.
-      result = t[0, len].dup
-      subtract_limbs(result, n) if t[len] != 0 || compare_limbs(result, n) >= 0
-      result
+      # Compute t - n over the len + 1 limbs and keep it only when it did not
+      # borrow, which is the same as t >= n.
+      borrow = 0_u64
+      j = 0
+      while j < len
+        diff = tp[j].to_u64 &- np[j].to_u64 &- borrow
+        op[j] = lo32(diff)
+        borrow = (diff >> 32) & 1_u64
+        j += 1
+      end
+      top = tp[len].to_u64 &- borrow
+      mask = 0_u32 &- (1_u32 &- ((top >> 32) & 1_u64).to_u32)
+      j = 0
+      while j < len
+        op[j] = (op[j] & mask) | (tp[j] & ~mask)
+        j += 1
+      end
+      nil
     end
 
     # Little-endian 32-bit limbs of a big-endian byte string, which is left
-    # padded when len * 4 is larger than the string.
+    # padded when len * 4 is larger than the string. Whole eight-byte groups
+    # decode as one UInt64, which covers two limbs per group.
     private def self.to_limbs(bytes : Bytes, len : Int32) : Array(UInt32)
       limbs = Array(UInt32).new(len, 0_u32)
-      byte_index = bytes.size - 1
-      index = 0
-      while byte_index >= 0 && index < len * 4
-        limbs[index // 4] |= bytes[byte_index].to_u32 << ((index % 4) * 8)
-        byte_index -= 1
-        index += 1
+      src = bytes.size
+      limb = 0
+      while src > 0 && limb < len
+        if src >= 8
+          value = IO::ByteFormat::BigEndian.decode(UInt64, bytes[src - 8, 8])
+          limbs[limb] = (value & 0xFFFF_FFFF_u64).to_u32!
+          limbs[limb + 1] = (value >> 32).to_u32! if limb + 1 < len
+          src -= 8
+          limb += 2
+        else
+          value = 0_u64
+          i = 0
+          while i < src
+            value = (value << 8) | bytes[i].to_u64
+            i += 1
+          end
+          limbs[limb] = (value & 0xFFFF_FFFF_u64).to_u32!
+          limbs[limb + 1] = (value >> 32).to_u32! if limb + 1 < len
+          src = 0
+        end
       end
       limbs
     end
 
     # Big-endian encoding of x in exactly *size* bytes, which must not exceed
-    # the encoded length of the limbs.
+    # the encoded length of the limbs. The inverse of the grouping above: whole
+    # eight-byte groups encode from two limbs at a time.
     private def self.to_bytes(x : Array(UInt32), size : Int32) : Bytes
       bytes = Bytes.new(size)
-      position = size - 1
-      index = 0
-      while position >= 0
-        bytes[position] = ((x[index // 4] >> ((index % 4) * 8)) & 0xFF_u32).to_u8!
-        position -= 1
-        index += 1
+      dst = size
+      limb = 0
+      while dst > 0
+        lo = limb < x.size ? x[limb].to_u64 : 0_u64
+        hi = limb + 1 < x.size ? x[limb + 1].to_u64 : 0_u64
+        if dst >= 8
+          IO::ByteFormat::BigEndian.encode(lo | (hi << 32), bytes[dst - 8, 8])
+          dst -= 8
+          limb += 2
+        else
+          value = lo | (hi << 32)
+          i = dst - 1
+          while i >= 0
+            bytes[i] = (value & 0xFF_u64).to_u8!
+            value >>= 8
+            i -= 1
+          end
+          dst = 0
+        end
       end
       bytes
     end

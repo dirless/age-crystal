@@ -98,7 +98,12 @@ module Age
 
   # The matching identity: AGE-SECRET-KEY-PQ-1... over the 32-byte X-Wing seed.
   class MLKEM768X25519Identity < Identity
-    getter public_key : PublicKey
+    # Deriving the recipient runs a whole ML-KEM-768 key generation plus an
+    # X25519 base multiplication, and unwrapping never needs it, so it is only
+    # computed for a caller that actually asks for the public key.
+    getter public_key : PublicKey do
+      PublicKey.new(Bech32.encode(MLKEM768X25519_RECIPIENT_HRP, HPKE::XWingSuite.public_key(@seed)))
+    end
 
     @seed : Bytes
 
@@ -109,7 +114,6 @@ module Age
         raise Error.new("Invalid identity key length")
       end
       @seed = bytes
-      @public_key = PublicKey.new(Bech32.encode(MLKEM768X25519_RECIPIENT_HRP, HPKE::XWingSuite.public_key(@seed)))
     end
 
     def no_match_message : String

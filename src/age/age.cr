@@ -40,8 +40,7 @@ module Age
   # Use this when you need the corresponding public key without
   # generating a brand-new keypair (e.g. re-enrollment with an existing key).
   def self.keypair_from_secret(secret_key : String) : Keypair
-    sk = SecretKey.new(secret_key)
-    Keypair.new(sk.public_key, sk)
+    Keypair.new(SecretKey.new(secret_key))
   end
 
   # Encrypts to a single native age recipient.
@@ -65,7 +64,7 @@ module Age
 
   # Encrypts to any mix of recipient types, including passphrase recipients.
   def self.encrypt(data : Bytes, recipients : Enumerable(Recipient), armor : Bool = false) : Bytes
-    output = IO::Memory.new(armor ? data.size * 4 // 3 + 1024 : Stream.sealed_size(data.size) + 1024)
+    output = IO::Memory.new(armor ? data.size * 4 // 3 * 65 // 64 + 2048 : Stream.sealed_size(data.size) + 1024)
     encrypt(IO::Memory.new(data), output, recipients, armor: armor)
     output.to_slice
   end

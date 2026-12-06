@@ -55,11 +55,24 @@ module Age
         @total_bytes = 0_u64
       end
 
-      # Return the context to its freshly constructed state.
+      # Return the context to its freshly constructed state, or to a saved
+      # chaining value with *total_bytes* already absorbed, which lets a caller
+      # that hashes the same prefix repeatedly (HMAC's two pads) pay for that
+      # prefix once.
       def reset : Nil
         @state = H_INIT
         @block_len = 0
         @total_bytes = 0_u64
+      end
+
+      def state : StaticArray(UInt32, 8)
+        @state
+      end
+
+      def load_state(state : StaticArray(UInt32, 8), total_bytes : UInt64) : Nil
+        @state = state
+        @block_len = 0
+        @total_bytes = total_bytes
       end
 
       def update(data : Bytes) : Nil
@@ -119,11 +132,13 @@ module Age
         # 56 to 63 bytes in the final block has no room for the length, so the
         # padding spills into a second block. Everything is written into a
         # fixed 128-byte tail, never into a growable buffer.
-        tail = StaticArray(UInt8, PAD_SIZE).new(0_u8)
+        tail = uninitialized StaticArray(UInt8, PAD_SIZE)
         @block.to_slice[0, @block_len].copy_to(tail.to_slice)
-        tail[@block_len] = 0x80_u8
 
         tail_len = @block_len < 56 ? BLOCK_SIZE : PAD_SIZE
+        (tail.to_unsafe + @block_len + 1).clear(tail_len - 8 - (@block_len + 1))
+        tail[@block_len] = 0x80_u8
+
         bits = @total_bytes &* 8
         8.times do |i|
           tail[tail_len - 8 + i] = (bits >> (56 - 8 * i)).to_u8!

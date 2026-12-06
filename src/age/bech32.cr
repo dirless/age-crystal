@@ -3,8 +3,9 @@ module Age
   # The charset deliberately contains no '1', which is what makes the
   # separator search a reverse scan safe (see AGENTS.md).
   module Bech32
-    CHARSET   = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
-    GENERATOR = {0x3b6a57b2_u32, 0x26508e6d_u32, 0x1ea119fa_u32, 0x3d4233dd_u32, 0x2a1462b3_u32}
+    CHARSET       = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    UPPER_CHARSET = "QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L"
+    GENERATOR     = {0x3b6a57b2_u32, 0x26508e6d_u32, 0x1ea119fa_u32, 0x3d4233dd_u32, 0x2a1462b3_u32}
 
     # BIP-173 caps a bech32 string at 90 characters in total.
     MAX_LENGTH = 90
@@ -26,9 +27,10 @@ module Age
     # BIP-173 defines the checksum over the lower-case HRP, so a caller that
     # passes `AGE-PLUGIN-X-` must still get a string the reference decoders
     # accept. The checksum is therefore always computed over the lower-case
-    # form, and the whole result is upper-cased when the HRP was upper-case:
-    # Bech32 has no mixed case. A caller that wants the age CLI's
-    # `AGE-SECRET-KEY-1...` shape can pass the HRP in either case.
+    # form, and the result keeps the HRP's own case: an all-upper HRP has no
+    # lower-case letter left to change, and Bech32 has no mixed case. A caller
+    # that wants the age CLI's `AGE-SECRET-KEY-1...` shape can pass the HRP in
+    # either case.
     def self.encode(hrp : String, data : Bytes) : String
       flags = hrp.empty? ? 0 : case_flags(hrp)
       raise Age::Error.new("Invalid bech32 HRP: mixed case") if flags == CASE_MIXED
@@ -36,12 +38,22 @@ module Age
       lower_hrp = flags == CASE_UPPER ? hrp.downcase : hrp
       five_bit = convertbits(data, 8, 5, pad: true)
       checksum = create_checksum(lower_hrp, five_bit)
-      encoded = String.build(lower_hrp.bytesize + 1 + five_bit.size + 6) do |io|
-        io << lower_hrp << '1'
-        five_bit.each { |i| io << CHARSET[i] }
-        checksum.each { |i| io << CHARSET[i] }
+
+      buf = Bytes.new(hrp.bytesize + 1 + five_bit.size + 6)
+      hrp.to_slice.copy_to(buf)
+      chars = flags == CASE_UPPER ? UPPER_CHARSET.to_slice.to_unsafe : CHARSET.to_slice.to_unsafe
+      index = hrp.bytesize
+      buf[index] = 0x31_u8 # '1'
+      index += 1
+      five_bit.each do |value|
+        buf[index] = chars[value]
+        index += 1
       end
-      flags == CASE_UPPER ? encoded.upcase : encoded
+      checksum.each do |value|
+        buf[index] = chars[value]
+        index += 1
+      end
+      String.new(buf)
     end
 
     # Decodes a bech32 string. `max_length` defaults to the BIP-173 cap of 90

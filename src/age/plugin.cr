@@ -155,11 +155,23 @@ module Age
     # `max_message` exists so a test can exercise the body cap without feeding
     # a megabyte.
     class Reader
+      # Reverse base64 lookup for the strict body decoder: the index is the
+      # ASCII byte, the value its six-bit group, 0xff for anything outside the
+      # alphabet.
+      REVERSE = begin
+        table = StaticArray(UInt8, 128).new(0xff_u8)
+        Base64Codec::ALPHABET.to_slice.each_with_index { |c, i| table[c] = i.to_u8 }
+        table
+      end
+
       def initialize(@io : IO, @max_message : Int32 = MAX_MESSAGE)
-        @buffer = Bytes.new(4096)
+        # One line plus its newline has to fit contiguously, so the buffer is
+        # sized from the line cap rather than from the read size.
+        @buffer = Bytes.new(MAX_LINE + 2)
         @position = 0
         @available = 0
         @eof = false
+        @decoded = Bytes.new(BYTES_PER_LINE)
       end
 
       def read_message : Message
@@ -203,62 +215,111 @@ module Age
             end
           end
 
-          decoded = decode_body_line(String.new(line))
-          body.write(decoded)
+          decoded = decode_body_line(line)
+          body.write(@decoded[0, decoded])
           if body.size > @max_message
             raise Error.new("plugin message body exceeds #{@max_message} bytes")
           end
-          break if decoded.size < BYTES_PER_LINE
+          break if decoded < BYTES_PER_LINE
         end
         body.to_slice
       end
 
-      private def decode_body_line(line : String) : Bytes
-        decoded = begin
-          Format.b64_decode(line)
-        rescue ex : Error
-          raise Error.new("malformed plugin message: #{ex.message}")
+      # Strict unpadded base64, decoded into @decoded, whose length is returned.
+      # The checks are the ones a re-encode comparison used to make: no padding,
+      # nothing outside the alphabet, no length an encoder cannot produce, and
+      # no non-zero trailing bits.
+      private def decode_body_line(line : Bytes) : Int32
+        size = line.size
+        raise Error.new("malformed plugin message: body line is not canonical unpadded base64") if size % 4 == 1
+
+        decoded = @decoded
+        index = 0
+        written = 0
+        full = size - size % 4
+        while index < full
+          first = value_of(line[index])
+          second = value_of(line[index + 1])
+          third = value_of(line[index + 2])
+          fourth = value_of(line[index + 3])
+          decoded[written] = (first << 2) | (second >> 4)
+          decoded[written + 1] = ((second & 0x0f) << 4) | (third >> 2)
+          decoded[written + 2] = ((third & 0x03) << 6) | fourth
+          index += 4
+          written += 3
         end
 
-        unless Format.b64_encode(decoded) == line
-          raise Error.new("malformed plugin message: body line is not canonical unpadded base64")
+        case size - index
+        when 2
+          first = value_of(line[index])
+          second = value_of(line[index + 1])
+          raise Error.new("malformed plugin message: body line is not canonical unpadded base64") unless (second & 0x0f) == 0
+          decoded[written] = (first << 2) | (second >> 4)
+          written += 1
+        when 3
+          first = value_of(line[index])
+          second = value_of(line[index + 1])
+          third = value_of(line[index + 2])
+          raise Error.new("malformed plugin message: body line is not canonical unpadded base64") unless (third & 0x03) == 0
+          decoded[written] = (first << 2) | (second >> 4)
+          decoded[written + 1] = ((second & 0x0f) << 4) | (third >> 2)
+          written += 2
         end
-        if decoded.size > BYTES_PER_LINE
-          raise Error.new("malformed plugin message: body line decodes to more than #{BYTES_PER_LINE} bytes")
-        end
-        decoded
+        written
       end
 
+      private def value_of(byte : UInt8) : UInt8
+        value = byte < 128 ? REVERSE.unsafe_fetch(byte) : 0xff_u8
+        raise Error.new("malformed plugin message: body line is not canonical unpadded base64") if value == 0xff_u8
+        value
+      end
+
+      # The next line, as a view into the internal buffer. The view is valid
+      # until the next line is read, so a caller that keeps it copies it once.
       private def read_line(kind : String) : Bytes
-        line = IO::Memory.new
+        start = @position
         loop do
-          byte = read_byte
-          if byte.nil?
-            raise Error.new("plugin closed the connection while a #{kind} line was expected")
+          index = @position
+          limit = @available
+          while index < limit && @buffer[index] != 0x0a_u8
+            index += 1
           end
-          break if byte == 0x0a_u8
-          if line.size >= MAX_LINE
+
+          if index < limit
+            if index - start > MAX_LINE
+              raise Error.new("malformed plugin message: #{kind} line is longer than #{MAX_LINE} bytes")
+            end
+            line = @buffer[start, index - start]
+            @position = index + 1
+            return line
+          end
+
+          if limit - start > MAX_LINE
             raise Error.new("malformed plugin message: #{kind} line is longer than #{MAX_LINE} bytes")
           end
-          line.write_byte(byte)
-        end
-        line.to_slice
-      end
 
-      private def read_byte : UInt8?
-        if @position >= @available
-          return if @eof
-          @available = @io.read(@buffer)
-          @position = 0
-          if @available == 0
-            @eof = true
-            return
+          # Move the partial line to the front and refill behind it, so the
+          # whole line is contiguous in the buffer.
+          length = limit - start
+          length.times { |offset| @buffer[offset] = @buffer[start + offset] }
+          start = 0
+          @available = length
+          @position = length
+          break if @eof
+
+          read = begin
+            @io.read(@buffer[@available..])
+          rescue ex : IO::Error
+            raise Error.new("failed to read from the plugin: #{ex.message}")
           end
+          if read == 0
+            @eof = true
+            break
+          end
+          @available += read
         end
-        @position += 1
-        @buffer[@position - 1]
-      rescue ex : IO::Error
-        raise Error.new("failed to read from the plugin: #{ex.message}")
+
+        raise Error.new("plugin closed the connection while a #{kind} line was expected")
       end
     end
 
@@ -357,7 +418,7 @@ module Age
 
       private def drain_stderr(io : IO) : String
         sink = IO::Memory.new
-        buffer = Bytes.new(512)
+        buffer = Bytes.new(4096)
         begin
           until sink.size >= STDERR_LIMIT
             read = io.read(buffer)

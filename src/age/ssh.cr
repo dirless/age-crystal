@@ -28,6 +28,9 @@ module Age
     ED25519_INFO = "age-encryption.org/v1/ssh-ed25519"
     RSA_INFO     = "age-encryption.org/v1/ssh-rsa"
 
+    # The whitespace that separates the fields of an authorized_keys line.
+    KEY_FIELDS = /\s+/
+
     RSA_MIN_BITS = 2048
 
     # OpenSSH private key armor and container markers.
@@ -39,14 +42,19 @@ module Age
     # Accepts an authorized_keys line ("ssh-ed25519 AAAA... comment") as well
     # as the bare base64 key body.
     def self.wrap(public_key : String, file_key : Bytes) : Format::Stanza
-      wire = parse_public_key(public_key)
-      case wire_type(wire)
+      wrap_wire(parse_public_key(public_key), file_key)
+    end
+
+    # Wraps for an SSH public key that has already been parsed and validated.
+    def self.wrap_wire(wire : Bytes, file_key : Bytes) : Format::Stanza
+      type = wire_type(wire)
+      case type
       when ED25519_TYPE
         wrap_ed25519(wire, file_key)
       when RSA_TYPE
         wrap_rsa(wire, file_key)
       else
-        raise Error.new("Unsupported SSH recipient type: #{wire_type(wire)}")
+        raise Error.new("Unsupported SSH recipient type: #{type}")
       end
     end
 
@@ -77,7 +85,7 @@ module Age
     # Returns the SSH wire encoding of a supported public key, which is the
     # canonical form the age stanza uses as tag input.
     def self.parse_public_key(public_key : String) : Bytes
-      fields = public_key.strip.split(Regex.new("\\s+"))
+      fields = public_key.strip.split(KEY_FIELDS)
       raise Error.new("Invalid SSH public key: empty") if fields.empty?
 
       if fields[0] == ED25519_TYPE || fields[0] == RSA_TYPE
@@ -211,6 +219,9 @@ module Age
       getter seed : Bytes
       getter modulus : Bytes
       getter private_exponent : Bytes
+      getter prime_p : Bytes
+      getter prime_q : Bytes
+      getter iqmp : Bytes
 
       def initialize(
         @type : String,
@@ -218,6 +229,9 @@ module Age
         @seed : Bytes = Bytes.empty,
         @modulus : Bytes = Bytes.empty,
         @private_exponent : Bytes = Bytes.empty,
+        @prime_p : Bytes = Bytes.empty,
+        @prime_q : Bytes = Bytes.empty,
+        @iqmp : Bytes = Bytes.empty,
       )
       end
     end
@@ -250,7 +264,9 @@ module Age
 
       body = pem[body_start, end_index - body_start]
       compact = String.build(body.bytesize) do |io|
-        body.each_char { |char| io << char unless char.ascii_whitespace? }
+        body.each_byte do |byte|
+          io.write_byte(byte) unless byte == 0x20_u8 || (byte >= 0x09_u8 && byte <= 0x0d_u8)
+        end
       end
       raise Error.new("Invalid SSH private key: empty body") if compact.empty?
 
@@ -309,20 +325,21 @@ module Age
     end
 
     # The RSA private blob carries six mpints after the key type: n, e, d,
-    # iqmp, p, q and then the comment. Only n and d are needed here; the
-    # Chinese remainder parameters stay unused because the modexp is a plain
-    # left-to-right square and multiply.
+    # iqmp, p, q and then the comment. n and d drive the exponentiation; the
+    # Chinese remainder parameters let decryption split it into two half-size
+    # ones.
     private def self.parse_rsa_private(public_wire : Bytes, bytes : Bytes) : PrivateKey
       modulus, rest = read_mpint(bytes, 0)
       _public_exponent, rest = read_mpint(rest, 0)
       private_exponent, rest = read_mpint(rest, 0)
-      _iqmp, rest = read_mpint(rest, 0)
-      _prime_p, rest = read_mpint(rest, 0)
-      _prime_q, rest = read_mpint(rest, 0)
+      iqmp, rest = read_mpint(rest, 0)
+      prime_p, rest = read_mpint(rest, 0)
+      prime_q, rest = read_mpint(rest, 0)
       _comment, _rest = read_string(rest, 0)
 
       PrivateKey.new(RSA_TYPE, public_wire.dup,
-        modulus: modulus.dup, private_exponent: private_exponent.dup)
+        modulus: modulus.dup, private_exponent: private_exponent.dup,
+        prime_p: prime_p.dup, prime_q: prime_q.dup, iqmp: iqmp.dup)
     end
 
     # Adapter so an SSH public key can be used anywhere a Recipient is
@@ -330,12 +347,14 @@ module Age
     class Recipient < Age::Recipient
       getter public_key : String
 
+      @wire : Bytes
+
       def initialize(@public_key : String)
-        SSH.parse_public_key(@public_key)
+        @wire = SSH.parse_public_key(@public_key)
       end
 
       def wrap(file_key : Bytes) : Format::Stanza
-        SSH.wrap(@public_key, file_key)
+        SSH.wrap_wire(@wire, file_key)
       end
     end
 
@@ -356,6 +375,8 @@ module Age
       @x25519_public : Bytes
       @rsa_modulus : Bytes
       @rsa_private_exponent : Bytes
+      @rsa_crt : RSA::CrtParameters?
+      @ed25519_tweak : Bytes
 
       # *private_key* is the whole PEM text, armor included.
       def initialize(private_key : String)
@@ -367,6 +388,8 @@ module Age
         @x25519_public = Bytes.empty
         @rsa_modulus = parsed.modulus
         @rsa_private_exponent = parsed.private_exponent
+        @rsa_crt = nil
+        @ed25519_tweak = Bytes.empty
 
         case @type
         when ED25519_TYPE
@@ -374,10 +397,21 @@ module Age
           # The seed itself is not kept, only the X25519 scalar derived from it.
           Secure.zeroize(parsed.seed)
           @x25519_public = SSH.ed25519_to_x25519(@public_wire)
+          # The tweak depends only on the public key, so it is the same for
+          # every stanza and is computed once here.
+          @ed25519_tweak = HKDF.sha256(
+            Bytes.empty, @public_wire, ED25519_INFO.to_slice, ChaCha20Poly1305::KEY_SIZE)
         when RSA_TYPE
           # The same floor the encryption side enforces, so a key too weak to
           # encrypt to is also too weak to decrypt with.
           raise Error.new("RSA key size is too small") if RSA.bit_length(@rsa_modulus) < RSA_MIN_BITS
+          unless parsed.prime_p.empty? || parsed.prime_q.empty? || parsed.iqmp.empty?
+            # Kept for the lifetime of the identity so a decryption does not
+            # re-parse the key. It is checked against the modulus before use and
+            # ignored when it does not check out, so a bad hint costs speed, not
+            # correctness.
+            @rsa_crt = RSA::CrtParameters.new(parsed.prime_p, parsed.prime_q, parsed.iqmp)
+          end
         else
           raise Error.new("Unsupported SSH private key type: #{@type}")
         end
@@ -428,8 +462,7 @@ module Age
 
       private def unwrap_ed25519_body(ephemeral_public : Bytes, body : Bytes) : Bytes
         shared = X25519.shared_secret(@x25519_private, ephemeral_public)
-        tweak = HKDF.sha256(Bytes.empty, @public_wire, ED25519_INFO.to_slice, ChaCha20Poly1305::KEY_SIZE)
-        tweaked = X25519.shared_secret(tweak, shared)
+        tweaked = X25519.shared_secret(@ed25519_tweak, shared)
 
         salt = Bytes.new(ephemeral_public.size + @x25519_public.size)
         ephemeral_public.copy_to(salt)
@@ -439,7 +472,7 @@ module Age
         begin
           ChaCha20Poly1305.decrypt(wrap_key, ZERO_WRAP_NONCE.to_slice, body)
         ensure
-          Secure.zeroize(shared, tweak, tweaked, salt, wrap_key)
+          Secure.zeroize(shared, tweaked, salt, wrap_key)
         end
       end
 
@@ -453,7 +486,7 @@ module Age
           raise Error.new("ssh-rsa stanza must have exactly one argument") unless stanza.args.size == 1
           next unless tag_matches?(stanza.args[0])
 
-          return RSA.oaep_decrypt(@rsa_modulus, @rsa_private_exponent, stanza.body, RSA_INFO)
+          return RSA.oaep_decrypt(@rsa_modulus, @rsa_private_exponent, stanza.body, RSA_INFO, @rsa_crt)
         end
         nil
       end

@@ -249,19 +249,24 @@ Measured with `bench/bench.cr` on one Linux x86-64 machine, release build:
 
 | Operation | Time | Throughput |
 |-----------|------|------------|
-| X25519 scalar multiplication | 48 us | |
-| `keygen` | 49 us | |
-| encrypt 1 KiB | 120 us | |
-| decrypt 1 KiB | 73 us | |
+| X25519 scalar multiplication | 43 us | |
+| `keygen` | 42 us | |
+| encrypt 1 KiB | 104 us | |
+| decrypt 1 KiB | 63 us | |
 | encrypt 1 MiB | 2.4 ms | ~435 MiB/s |
 | decrypt 1 MiB | 2.3 ms | ~460 MiB/s |
+| encrypt 1 MiB armored | 2.9 ms | ~350 MiB/s |
+| decrypt 1 MiB armored | 3.1 ms | ~325 MiB/s |
 | ChaCha20-Poly1305, 1 MiB | 2.2 ms | ~480 MiB/s |
 | SHA-256, 1 MiB | 3.2 ms | ~330 MiB/s |
 | HMAC-SHA-256, 1 MiB | 3.2 ms | ~320 MiB/s |
 
-Small messages are dominated by the two X25519 scalar multiplications (about 48 us
+Small messages are dominated by the two X25519 scalar multiplications (about 43 us
 each); large ones by the AEAD. Everything is branch free and heap free on the hot
-paths: no per-block allocations, no whole-payload copies, and no `BigInt`.
+paths: no per-block allocations, no whole-payload copies, and no `BigInt`. The
+armored rows pay one extra pass over the base64 text: lines are decoded in groups
+and encoded into a reused buffer, so the wrapper adds about a third of the time
+the AEAD takes rather than doubling it.
 
 Streaming a 100 MiB file round trip through `Age.encrypt(IO, IO, ...)` and
 `Age.decrypt(IO, IO, ...)` takes about 0.5 s and peaks at 3.4 MiB of resident memory,

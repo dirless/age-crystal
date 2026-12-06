@@ -150,11 +150,13 @@ module Age
         # 112 to 127 bytes in the final block has no room for the length, so the
         # padding spills into a second block. Everything is written into a fixed
         # 256-byte tail, never into a growable buffer.
-        tail = StaticArray(UInt8, PAD_SIZE).new(0_u8)
+        tail = uninitialized StaticArray(UInt8, PAD_SIZE)
         @block.to_slice[0, @block_len].copy_to(tail.to_slice)
-        tail[@block_len] = 0x80_u8
 
         tail_len = @block_len < 112 ? BLOCK_SIZE : PAD_SIZE
+        (tail.to_unsafe + @block_len + 1).clear(tail_len - 8 - (@block_len + 1))
+        tail[@block_len] = 0x80_u8
+
         # The length field is 128 bits wide but the byte count is a UInt64, so
         # the upper eight bytes of the field stay zero and messages shorter than
         # 2^61 bytes are the supported range. The tradeoff is the same one

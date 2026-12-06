@@ -30,6 +30,14 @@ describe Age::SHA3 do
         Age::SHA3::SHA3256.digest(Bytes.new(200, 0x61_u8)).hexstring
     end
 
+    it "hashes a message that spans seven rate blocks" do
+      # 1000 bytes leave 48 bytes in the final block, so the padding has to
+      # clear the stale bytes the previous block left behind.
+      data = Bytes.new(1_000) { |i| ((i * 37 + 11) % 256).to_u8! }
+      assert_equal "eb1fd0b44c01e5ed7d60ce15b72cc66ba960c5dde7aacdb269d3876107bdc801",
+        Age::SHA3::SHA3256.digest(data).hexstring
+    end
+
     it "hashes all 256 byte values" do
       assert_equal "9b04c091da96b997afb8f2585d608aebe9c4a904f7d52c8f28c7e4d2dd9fba5f",
         Age::SHA3::SHA3256.digest(Bytes.new(256, &.to_u8!)).hexstring

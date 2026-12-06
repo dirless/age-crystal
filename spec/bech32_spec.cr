@@ -115,6 +115,19 @@ describe Age::Bech32 do
       assert_equal data.hexstring, decoded.hexstring
     end
 
+    it "keeps an upper-case HRP and payload in one case" do
+      {1, 2, 31, 32, 33, 1216}.each do |size|
+        data = Random::Secure.random_bytes(size)
+        upper = Age::Bech32.encode("AGE-PLUGIN-EXAMPLE-", data)
+
+        assert_equal Age::Bech32.encode("age-plugin-example-", data).upcase, upper
+        assert_equal upper, upper.upcase
+        hrp, decoded = Age::Bech32.decode(upper, nil)
+        assert_equal "age-plugin-example-", hrp
+        assert_equal data.hexstring, decoded.hexstring
+      end
+    end
+
     it "rejects a mixed-case HRP" do
       assert_raises(Age::Error) { Age::Bech32.encode("Age", Bytes.new(32)) }
     end

@@ -8,6 +8,14 @@ module Age
   module HKDF
     MAX_EXPAND_BLOCKS = 255
 
+    # HashLen zero bytes, the RFC 5869 section 2.2 stand-in for an absent salt.
+    # Shared by every call and never written to.
+    ZERO_SALT = Bytes.new(Age::SHA256::DIGEST_SIZE)
+
+    # T(i-1) || info || counter fits this stack buffer whenever info is at most
+    # HashLen bytes long.
+    EXPAND_BUFFER_SIZE = Age::SHA256::DIGEST_SIZE * 2 + 1
+
     def self.sha256(ikm : Bytes, salt : Bytes, info : Bytes, length : Int32) : Bytes
       raise ArgumentError.new("length must not be negative") if length < 0
       if length > MAX_EXPAND_BLOCKS * SHA256::DIGEST_SIZE
@@ -17,7 +25,7 @@ module Age
       # Extract: PRK = HMAC-SHA256(salt, IKM). Per RFC 5869 section 2.2, a salt
       # that is not provided is HashLen zero bytes, which is what the age header
       # MAC asks for by passing `Bytes.new(0)`.
-      key = salt.empty? ? Bytes.new(SHA256::DIGEST_SIZE) : salt
+      key = salt.empty? ? ZERO_SALT : salt
       prk = HMAC.digest(key, ikm)
 
       output = Bytes.new(length)
@@ -27,7 +35,13 @@ module Age
       # T(i-1) prefix, the info string and the counter share one buffer that is
       # reused by every block; the digest of the block just produced overwrites
       # the T(i-1) slot for the next round.
-      buffer = Bytes.new(SHA256::DIGEST_SIZE + info.size + 1)
+      #
+      # An info string up to HashLen long fits the stack buffer every call
+      # already carries; a longer one falls back to an exactly sized heap
+      # buffer. Either way `buffer` spans only the bytes this loop writes.
+      stack = uninitialized StaticArray(UInt8, EXPAND_BUFFER_SIZE)
+      storage = info.size <= SHA256::DIGEST_SIZE ? stack.to_slice : Bytes.new(SHA256::DIGEST_SIZE + info.size + 1)
+      buffer = storage[0, SHA256::DIGEST_SIZE + info.size + 1]
       info.copy_to(buffer + SHA256::DIGEST_SIZE)
       counter_offset = SHA256::DIGEST_SIZE + info.size
 
@@ -39,7 +53,7 @@ module Age
       # Each block digest goes into a stack buffer first: its last part is
       # copied to the output (truncated when `length` is not a multiple of
       # HashLen) and the whole of it becomes T(i-1) for the next block.
-      digest = StaticArray(UInt8, SHA256::DIGEST_SIZE).new(0_u8)
+      digest = uninitialized StaticArray(UInt8, SHA256::DIGEST_SIZE)
       block = digest.to_slice
 
       # One context for every block: the PRK is expanded once and then the

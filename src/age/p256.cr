@@ -117,109 +117,132 @@ module Age
 
     # Reduce a five-limb value below 2p to fewer than p. The subtraction and
     # the choice between the difference and the original are done with masks,
-    # so no branch depends on the value.
+    # so no branch depends on the value. The carry chain is written out with
+    # limb locals so the loops index no StaticArray at run time.
+    @[AlwaysInline]
     private def self.reduce(value : StaticArray(UInt64, 5)) : Fe
-      diff = StaticArray(UInt64, 5).new(0_u64)
-      borrow = 0_u64
-      5.times do |j|
-        subtrahend = j < 4 ? P[j].to_u128 + borrow.to_u128 : borrow.to_u128
-        d = value[j].to_u128 &- subtrahend
-        borrow = (d >> 64).to_u64 & 1_u64
-        diff[j] = d.to_u64!
-      end
+      v0 = value[0]
+      v1 = value[1]
+      v2 = value[2]
+      v3 = value[3]
+      v4 = value[4]
 
-      # borrow is 0 exactly when value >= p, in which case diff = value - p.
-      mask = 0_u64 &- (1_u64 &- borrow)
-      result = StaticArray(UInt64, 4).new(0_u64)
-      4.times { |j| result[j] = (diff[j] & mask) | (value[j] & ~mask) }
-      result
+      d0 = v0.to_u128 &- P[0].to_u128
+      b0 = (d0 >> 64).to_u64 & 1_u64
+      d1 = v1.to_u128 &- P[1].to_u128 &- b0.to_u128
+      b1 = (d1 >> 64).to_u64 & 1_u64
+      d2 = v2.to_u128 &- P[2].to_u128 &- b1.to_u128
+      b2 = (d2 >> 64).to_u64 & 1_u64
+      d3 = v3.to_u128 &- P[3].to_u128 &- b2.to_u128
+      b3 = (d3 >> 64).to_u64 & 1_u64
+      d4 = v4.to_u128 &- b3.to_u128
+      b4 = (d4 >> 64).to_u64 & 1_u64
+
+      # b4 is 0 exactly when value >= p, in which case the difference is value - p.
+      mask = 0_u64 &- (1_u64 &- b4)
+      StaticArray[
+        (d0.to_u64! & mask) | (v0 & ~mask),
+        (d1.to_u64! & mask) | (v1 & ~mask),
+        (d2.to_u64! & mask) | (v2 & ~mask),
+        (d3.to_u64! & mask) | (v3 & ~mask),
+      ]
     end
 
+    @[AlwaysInline]
     private def self.fe_add(a : Fe, b : Fe) : Fe
-      sum = StaticArray(UInt64, 5).new(0_u64)
-      carry = 0_u64
-      4.times do |j|
-        acc = a[j].to_u128 + b[j].to_u128 + carry.to_u128
-        sum[j] = acc.to_u64!
-        carry = (acc >> 64).to_u64!
-      end
-      sum[4] = carry
-      reduce(sum)
+      s0 = a[0].to_u128 &+ b[0].to_u128
+      s1 = a[1].to_u128 &+ b[1].to_u128 &+ (s0 >> 64)
+      s2 = a[2].to_u128 &+ b[2].to_u128 &+ (s1 >> 64)
+      s3 = a[3].to_u128 &+ b[3].to_u128 &+ (s2 >> 64)
+      reduce(StaticArray[
+        s0.to_u64!, s1.to_u64!, s2.to_u64!, s3.to_u64!, (s3 >> 64).to_u64!,
+      ])
     end
 
+    @[AlwaysInline]
     private def self.fe_sub(a : Fe, b : Fe) : Fe
-      diff = StaticArray(UInt64, 4).new(0_u64)
-      borrow = 0_u64
-      4.times do |j|
-        d = a[j].to_u128 &- b[j].to_u128 &- borrow.to_u128
-        borrow = (d >> 64).to_u64 & 1_u64
-        diff[j] = d.to_u64!
-      end
+      d0 = a[0].to_u128 &- b[0].to_u128
+      b0 = (d0 >> 64).to_u64 & 1_u64
+      d1 = a[1].to_u128 &- b[1].to_u128 &- b0.to_u128
+      b1 = (d1 >> 64).to_u64 & 1_u64
+      d2 = a[2].to_u128 &- b[2].to_u128 &- b1.to_u128
+      b2 = (d2 >> 64).to_u64 & 1_u64
+      d3 = a[3].to_u128 &- b[3].to_u128 &- b2.to_u128
+      b3 = (d3 >> 64).to_u64 & 1_u64
 
       # When the subtraction borrowed, add p back so the result is in [0, p).
-      mask = 0_u64 &- borrow
-      carry = 0_u64
-      4.times do |j|
-        acc = diff[j].to_u128 + (P[j] & mask).to_u128 + carry.to_u128
-        diff[j] = acc.to_u64!
-        carry = (acc >> 64).to_u64!
-      end
-      diff
+      mask = 0_u64 &- b3
+      r0 = d0.to_u64!.to_u128 &+ (P[0] & mask).to_u128
+      r1 = d1.to_u64!.to_u128 &+ (P[1] & mask).to_u128 &+ (r0 >> 64)
+      r2 = d2.to_u64!.to_u128 &+ (P[2] & mask).to_u128 &+ (r1 >> 64)
+      r3 = d3.to_u64!.to_u128 &+ (P[3] & mask).to_u128 &+ (r2 >> 64)
+      StaticArray[r0.to_u64!, r1.to_u64!, r2.to_u64!, r3.to_u64!]
     end
 
     # Montgomery multiplication, CIOS (Koc et al., "Analyzing and comparing
     # Montgomery multiplication algorithms"). n0' = 1 for p256, so the
     # reduction multiplier is the low limb of the accumulator.
+    @[AlwaysInline]
     private def self.fe_mul(a : Fe, b : Fe) : Fe
       t = StaticArray(UInt64, 6).new(0_u64)
+      tp = t.to_unsafe
+      ap = a.to_unsafe
+      bp = b.to_unsafe
 
-      4.times do |i|
+      i = 0
+      while i < 4
         carry = 0_u64
-        4.times do |j|
-          acc = t[j].to_u128 + a[j].to_u128 * b[i].to_u128 + carry.to_u128
-          t[j] = acc.to_u64!
-          carry = (acc >> 64).to_u64!
-        end
-        acc = t[4].to_u128 + carry.to_u128
-        t[4] = acc.to_u64!
-        t[5] = (acc >> 64).to_u64!
-
-        multiplier = t[0]
-        acc = t[0].to_u128 + multiplier.to_u128 * P[0].to_u128
-        carry = (acc >> 64).to_u64!
-        j = 1
+        bi = bp[i]
+        j = 0
         while j < 4
-          acc = t[j].to_u128 + multiplier.to_u128 * P[j].to_u128 + carry.to_u128
-          t[j - 1] = acc.to_u64!
+          acc = tp[j].to_u128 + ap[j].to_u128 * bi.to_u128 + carry.to_u128
+          tp[j] = acc.to_u64!
           carry = (acc >> 64).to_u64!
           j += 1
         end
-        acc = t[4].to_u128 + carry.to_u128
-        t[3] = acc.to_u64!
-        t[4] = t[5] &+ (acc >> 64).to_u64!
+        acc = tp[4].to_u128 + carry.to_u128
+        tp[4] = acc.to_u64!
+        tp[5] = (acc >> 64).to_u64!
+
+        multiplier = tp[0]
+        acc = tp[0].to_u128 + multiplier.to_u128 * P[0].to_u128
+        carry = (acc >> 64).to_u64!
+        j = 1
+        while j < 4
+          acc = tp[j].to_u128 + multiplier.to_u128 * P[j].to_u128 + carry.to_u128
+          tp[j - 1] = acc.to_u64!
+          carry = (acc >> 64).to_u64!
+          j += 1
+        end
+        acc = tp[4].to_u128 + carry.to_u128
+        tp[3] = acc.to_u64!
+        tp[4] = tp[5] &+ (acc >> 64).to_u64!
+        i += 1
       end
 
-      reduce(StaticArray[t[0], t[1], t[2], t[3], t[4]])
+      reduce(StaticArray[tp[0], tp[1], tp[2], tp[3], tp[4]])
     end
 
     # Return *b* when *mask* is all ones and *a* when it is zero.
+    @[AlwaysInline]
     private def self.fe_select(a : Fe, b : Fe, mask : UInt64) : Fe
-      result = StaticArray(UInt64, 4).new(0_u64)
-      4.times { |i| result[i] = (a[i] & ~mask) | (b[i] & mask) }
-      result
+      StaticArray[
+        (a[0] & ~mask) | (b[0] & mask),
+        (a[1] & ~mask) | (b[1] & mask),
+        (a[2] & ~mask) | (b[2] & mask),
+        (a[3] & ~mask) | (b[3] & mask),
+      ]
     end
 
     # Comparison of two reduced field elements, without early exit.
+    @[AlwaysInline]
     private def self.fe_eq(a : Fe, b : Fe) : Bool
-      diff = 0_u64
-      4.times { |i| diff |= a[i] ^ b[i] }
-      diff == 0
+      ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3])) == 0
     end
 
+    @[AlwaysInline]
     private def self.fe_zero?(a : Fe) : Bool
-      acc = 0_u64
-      4.times { |i| acc |= a[i] }
-      acc == 0
+      (a[0] | a[1] | a[2] | a[3]) == 0
     end
 
     # Bits of a 256-bit constant, most significant first, for the fixed
@@ -246,15 +269,14 @@ module Age
     # (p + 1) / 4, whose exponentiation is a square root for p = 3 mod 4.
     private SQRT_EXPONENT_BITS = bits_of(SQRT_EXPONENT)
 
-    # Fixed-exponent exponentiation: the square-and-multiply sequence is
-    # chosen by the (public) exponent bits through a mask, so the running time
-    # does not depend on the (possibly secret) base.
+    # Fixed-exponent exponentiation. Both exponents are public constants, so
+    # the multiply can be skipped on a zero bit: that branches only on the
+    # exponent, never on the (possibly secret) base.
     private def self.fe_pow(base : Fe, bits : StaticArray(UInt8, 256)) : Fe
       result = ONE_MONT
       256.times do |i|
         result = fe_mul(result, result)
-        product = fe_mul(result, base)
-        result = fe_select(result, product, 0_u64 &- bits[i].to_u64)
+        result = fe_mul(result, base) if bits[i] == 1
       end
       result
     end
@@ -266,25 +288,24 @@ module Age
     # ==================== encoding ====================
 
     # Read 32 big-endian bytes into canonical limbs, without reducing.
+    @[AlwaysInline]
     private def self.limbs_from_bytes(bytes : Bytes) : Fe
-      limbs = StaticArray(UInt64, 4).new(0_u64)
-      4.times do |i|
-        limb = 0_u64
-        base = 32 - 8 * i - 8
-        8.times { |j| limb = (limb << 8) | bytes[base + j].to_u64 }
-        limbs[i] = limb
-      end
-      limbs
+      StaticArray[
+        IO::ByteFormat::BigEndian.decode(UInt64, bytes[24, 8]),
+        IO::ByteFormat::BigEndian.decode(UInt64, bytes[16, 8]),
+        IO::ByteFormat::BigEndian.decode(UInt64, bytes[8, 8]),
+        IO::ByteFormat::BigEndian.decode(UInt64, bytes[0, 8]),
+      ]
     end
 
     # Write canonical limbs as 32 big-endian bytes.
+    @[AlwaysInline]
     private def self.limbs_to_bytes(limbs : Fe) : Bytes
       bytes = Bytes.new(32)
-      4.times do |i|
-        limb = limbs[i]
-        base = 32 - 8 * i - 8
-        8.times { |j| bytes[base + j] = (limb >> (56 - 8 * j)).to_u8! }
-      end
+      IO::ByteFormat::BigEndian.encode(limbs[0], bytes[24, 8])
+      IO::ByteFormat::BigEndian.encode(limbs[1], bytes[16, 8])
+      IO::ByteFormat::BigEndian.encode(limbs[2], bytes[8, 8])
+      IO::ByteFormat::BigEndian.encode(limbs[3], bytes[0, 8])
       bytes
     end
 
@@ -314,9 +335,51 @@ module Age
       fe_mul(fe_from_bytes(bytes), R2)
     end
 
+    # The Montgomery reduction of *value*, that is value * R^-1 mod p. This is
+    # the reduction half of CIOS with b = 1, so three of the four outer
+    # multiplication passes fe_mul would run are gone.
+    @[AlwaysInline]
+    private def self.from_mont(value : Fe) : Fe
+      t = StaticArray(UInt64, 5).new(0_u64)
+      tp = t.to_unsafe
+      vp = value.to_unsafe
+      tp[0] = vp[0]
+      tp[1] = vp[1]
+      tp[2] = vp[2]
+      tp[3] = vp[3]
+
+      i = 0
+      while i < 4
+        multiplier = tp[0]
+        acc = tp[0].to_u128 + multiplier.to_u128 * P[0].to_u128
+        carry = (acc >> 64).to_u64!
+        j = 1
+        while j < 4
+          acc = tp[j].to_u128 + multiplier.to_u128 * P[j].to_u128 + carry.to_u128
+          tp[j - 1] = acc.to_u64!
+          carry = (acc >> 64).to_u64!
+          j += 1
+        end
+        acc = tp[4].to_u128 + carry.to_u128
+        tp[3] = acc.to_u64!
+        tp[4] = (acc >> 64).to_u64!
+        i += 1
+      end
+
+      reduce(StaticArray[tp[0], tp[1], tp[2], tp[3], tp[4]])
+    end
+
     # Montgomery form back to canonical bytes.
+    @[AlwaysInline]
     private def self.fe_to_bytes(value : Fe) : Bytes
-      limbs_to_bytes(fe_mul(value, StaticArray[1_u64, 0_u64, 0_u64, 0_u64]))
+      limbs_to_bytes(from_mont(value))
+    end
+
+    # The parity of the canonical form, which is the low bit of the reduced
+    # value and needs no byte encoding.
+    @[AlwaysInline]
+    private def self.fe_parity(value : Fe) : UInt8
+      (from_mont(value).to_unsafe[0] & 1_u64).to_u8!
     end
 
     # ==================== point arithmetic ====================
@@ -399,16 +462,104 @@ module Age
       Point.new(fe_select(a.x, b.x, mask), fe_select(a.y, b.y, mask), fe_select(a.z, b.z, mask))
     end
 
-    # Scalar multiplication, most significant bit first, with a dummy addition
-    # per bit so every iteration runs the same operations. The scalar is a
-    # 32-byte big-endian integer.
+    # Scalar multiplication with a constant-time 4-bit fixed window. The scalar
+    # is a 32-byte big-endian integer. Every one of the 64 windows runs four
+    # doublings and one addition, and the digit lookup scans all 16 precomputed
+    # points through a mask, so no group operation or table index depends on
+    # the scalar.
     private def self.point_multiply(point : Point, scalar : Bytes) : Point
+      table = StaticArray(Point, 16).new(INFINITY)
+      table[0] = INFINITY
+      table[1] = point
+      i = 2
+      while i < 16
+        table[i] = point_add(table[i - 1], point)
+        i += 1
+      end
+
       result = INFINITY
-      256.times do |i|
-        result = point_double(result)
-        sum = point_add(result, point)
-        bit = (scalar[i // 8] >> (7 - i % 8)) & 1_u8
-        result = point_select(result, sum, bit)
+      window = 0
+      while window < 64
+        4.times { result = point_double(result) }
+
+        byte = scalar[window >> 1]
+        digit = (window & 1) == 0 ? (byte >> 4) : (byte & 0x0F_u8)
+
+        selected = INFINITY
+        candidate = 0
+        while candidate < 16
+          difference = candidate.to_u8! ^ digit
+          keep = ((difference | (0_u8 &- difference)) >> 7) ^ 1_u8
+          selected = point_select(selected, table[candidate], keep)
+          candidate += 1
+        end
+
+        result = point_add(result, selected)
+        window += 1
+      end
+      result
+    end
+
+    # A 4-bit comb over the fixed base point: for each of the 64 windows the 15
+    # nonzero multiples of 16^j * G are precomputed, so a base-point scalar
+    # multiplication is 64 complete additions and no doublings. The table is
+    # built once on first use behind a mutex and is read-only afterwards.
+    private COMB_WINDOWS = 64
+
+    @@base_comb : Pointer(Point)?
+    @@base_comb_mutex = Mutex.new
+
+    private def self.base_comb : Pointer(Point)
+      @@base_comb_mutex.synchronize do
+        comb = @@base_comb
+        comb ? comb : (@@base_comb = build_base_comb)
+      end
+    end
+
+    private def self.build_base_comb : Pointer(Point)
+      comb = Pointer(Point).malloc(COMB_WINDOWS * 16)
+      power = BASE
+      window = 0
+      while window < COMB_WINDOWS
+        offset = window * 16
+        comb[offset] = INFINITY
+        comb[offset + 1] = power
+        digit = 2
+        while digit < 16
+          comb[offset + digit] = point_add(comb[offset + digit - 1], power)
+          digit += 1
+        end
+        4.times { power = point_double(power) }
+        window += 1
+      end
+      comb
+    end
+
+    # Scalar multiplication of the fixed base point through the comb. Every
+    # window scans all 16 entries through a mask, so no table index depends on
+    # the scalar.
+    private def self.point_multiply_base(scalar : Bytes) : Point
+      comb = base_comb
+      result = INFINITY
+      window = 0
+      while window < COMB_WINDOWS
+        # Window 0 is the least significant nibble, so the scalar bytes are
+        # read from the end and the even windows take the low nibble.
+        byte = scalar[31 - (window >> 1)]
+        digit = (window & 1) == 0 ? (byte & 0x0F_u8) : (byte >> 4)
+
+        selected = INFINITY
+        candidate = 0
+        offset = window * 16
+        while candidate < 16
+          difference = candidate.to_u8! ^ digit
+          keep = ((difference | (0_u8 &- difference)) >> 7) ^ 1_u8
+          selected = point_select(selected, comb[offset + candidate], keep)
+          candidate += 1
+        end
+
+        result = point_add(result, selected)
+        window += 1
       end
       result
     end
@@ -445,7 +596,7 @@ module Age
           raise Age::Error.new("Invalid P-256 compressed point: not on the curve")
         end
         # Pick the root whose canonical encoding has the prefix's parity.
-        if (fe_to_bytes(y)[31] & 1_u8) != (prefix & 1_u8)
+        if fe_parity(y) != (prefix & 1_u8)
           y = fe_sub(ZERO, y)
         end
         Point.new(x, y, ONE_MONT)
@@ -502,13 +653,36 @@ module Age
     # The compressed SEC 1 public key for *private_key*.
     def self.public_from_private(private_key : Bytes) : Bytes
       check_scalar(private_key)
-      point = point_multiply(BASE, private_key)
+      point = point_multiply_base(private_key)
       x, y = to_affine(point)
-      y_bytes = fe_to_bytes(y)
       compressed = Bytes.new(33)
-      compressed[0] = (y_bytes[31] & 1_u8) == 0 ? 0x02_u8 : 0x03_u8
+      compressed[0] = fe_parity(y) == 0 ? 0x02_u8 : 0x03_u8
       fe_to_bytes(x).copy_to(compressed + 1)
       compressed
+    end
+
+    # The uncompressed SEC 1 public key for *private_key*, built straight from
+    # the affine coordinates of the base-point multiplication so the ephemeral
+    # key in HPKE does not have to be decompressed again.
+    def self.uncompressed_from_private(private_key : Bytes) : Bytes
+      check_scalar(private_key)
+      point = point_multiply_base(private_key)
+      x, y = to_affine(point)
+      uncompressed = Bytes.new(65)
+      uncompressed[0] = 0x04_u8
+      fe_to_bytes(x).copy_to(uncompressed + 1)
+      fe_to_bytes(y).copy_to(uncompressed + 33)
+      uncompressed
+    end
+
+    # Generate a key pair whose public half is uncompressed, for the HPKE
+    # encapsulation key.
+    def self.generate_keypair_uncompressed : {Bytes, Bytes}
+      loop do
+        private_key = Random::Secure.random_bytes(32)
+        next unless scalar_in_range?(private_key)
+        return {private_key, uncompressed_from_private(private_key)}
+      end
     end
 
     # The x-coordinate of the ECDH product as 32 big-endian bytes, which is
@@ -552,7 +726,7 @@ module Age
       point = parse_point(public_key)
       x, y = to_affine(point)
       compressed = Bytes.new(33)
-      compressed[0] = (fe_to_bytes(y)[31] & 1_u8) == 0 ? 0x02_u8 : 0x03_u8
+      compressed[0] = fe_parity(y) == 0 ? 0x02_u8 : 0x03_u8
       fe_to_bytes(x).copy_to(compressed + 1)
       compressed
     end

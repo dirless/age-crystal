@@ -180,7 +180,7 @@ describe Age do
 
     it "rejects public key with only the prefix" do
       assert_raises(Age::Error) do
-        # "age1" alone is not a valid key — encryption should fail
+        # "age1" alone is not a valid key, so encryption should fail
         key = Age::PublicKey.new("age1")
         Age.encrypt("test", key)
       end
@@ -188,7 +188,7 @@ describe Age do
 
     it "rejects secret key with only the prefix" do
       assert_raises(Age::Error) do
-        # "AGE-SECRET-KEY-1" alone is not a valid key — decryption should fail
+        # "AGE-SECRET-KEY-1" alone is not a valid key, so decryption should fail
         keypair = Age.keygen
         ct = Age.encrypt("test", keypair.public_key)
         key = Age::SecretKey.new("AGE-SECRET-KEY-1")
@@ -249,6 +249,13 @@ describe "key handling" do
   it "exposes the public key of a secret key" do
     keypair = Age.keygen
     assert_equal keypair.public_key.value, keypair.secret_key.public_key.value
+  end
+
+  it "builds a keypair from a secret key alone" do
+    original = Age.keygen
+    pair = Age::Keypair.new(original.secret_key)
+    assert_equal original.public_key.value, pair.public_key.value
+    assert_equal original.secret_key.value, pair.secret_key.value
   end
 
   it "rejects a secret key whose payload is not 32 bytes" do
