@@ -40,18 +40,18 @@ module Age
     raise Error.new("Invalid recipient key HRP: #{hrp}") unless hrp == "age"
     raise Error.new("Invalid recipient public key length") unless pub_bytes.size == 32
 
-    file_key    = Random::Secure.random_bytes(16)
+    file_key = Random::Secure.random_bytes(16)
     ephem_priv, ephem_pub = X25519.generate_keypair
-    shared      = X25519.shared_secret(ephem_priv, pub_bytes)
+    shared = X25519.shared_secret(ephem_priv, pub_bytes)
 
     salt = concat(ephem_pub, pub_bytes)
     wrap_key = HKDF.sha256(shared, salt, X25519_INFO.to_slice, 32)
 
-    zero_nonce  = Bytes.new(12)
+    zero_nonce = Bytes.new(12)
     wrapped_key = ChaCha20Poly1305.encrypt(wrap_key, zero_nonce, file_key)
 
-    stanza  = Format::Stanza.new("X25519", [Format.b64_encode(ephem_pub)], wrapped_key)
-    header  = Format.write_header([stanza], file_key)
+    stanza = Format::Stanza.new("X25519", [Format.b64_encode(ephem_pub)], wrapped_key)
+    header = Format.write_header([stanza], file_key)
     payload = Stream.encrypt(file_key, data)
 
     concat(header.to_slice, payload)
@@ -86,7 +86,7 @@ module Age
   private def self.unwrap_file_key(
     stanzas : Array(Format::Stanza),
     sec_bytes : Bytes,
-    pub_bytes : Bytes
+    pub_bytes : Bytes,
   ) : Bytes?
     stanzas.each do |s|
       next unless s.type == "X25519"
@@ -96,12 +96,12 @@ module Age
         ephem_pub = Format.b64_decode(s.args[0])
         next unless ephem_pub.size == 32
 
-        shared   = X25519.shared_secret(sec_bytes, ephem_pub)
-        salt     = concat(ephem_pub, pub_bytes)
+        shared = X25519.shared_secret(sec_bytes, ephem_pub)
+        salt = concat(ephem_pub, pub_bytes)
         wrap_key = HKDF.sha256(shared, salt, X25519_INFO.to_slice, 32)
 
         zero_nonce = Bytes.new(12)
-        file_key   = ChaCha20Poly1305.decrypt(wrap_key, zero_nonce, s.body)
+        file_key = ChaCha20Poly1305.decrypt(wrap_key, zero_nonce, s.body)
         return file_key if file_key.size == 16
       rescue Age::Error
         next
@@ -111,7 +111,7 @@ module Age
   end
 
   private def self.verify_header_mac(file_key : Bytes, header_for_mac : String, mac : Bytes)
-    hmac_key     = HKDF.sha256(file_key, Bytes.new(0), "header".to_slice, 32)
+    hmac_key = HKDF.sha256(file_key, Bytes.new(0), "header".to_slice, 32)
     expected_mac = HMAC.digest(hmac_key, header_for_mac.to_slice)
 
     raise Error.new("Header MAC verification failed") unless constant_time_eq(mac, expected_mac)

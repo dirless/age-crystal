@@ -16,7 +16,7 @@ jobs:
           crystal: latest
       - run: shards install
       - run: crystal tool format --check
-      - run: bin/ameba
+      - run: crystal run lib/ameba/bin/ameba.cr
 
   spec:
     runs-on: ubuntu-latest

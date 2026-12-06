@@ -11,28 +11,29 @@ Every cryptographic primitive is hand-written in Crystal: SHA-256, HMAC-SHA256, 
 ## Commands
 
 ```sh
-shards install                      # installs dev dependency ameba into lib/
-crystal spec                        # full suite (~2s, 21 examples)
+shards install                      # installs dev dependencies ameba and minitest into lib/
+crystal spec                        # full suite (~2s, 21 tests, run by minitest)
 crystal spec spec/interop_spec.cr   # single file
 crystal build --no-codegen src/age-crystal.cr   # fast type check, no binary
-crystal tool format --check         # CI lint step (fails on HEAD, see below)
-ameba                               # CI lint step (fails on HEAD, see below)
+crystal tool format --check         # CI lint step
+ameba                               # CI lint step; see below for the shard-pinned binary
 ```
 
-Do not run `crystal tool format` over the repo as a reflex.
+## Lint gate and pre-commit hook
 
-## Lint state: both checks fail on HEAD
+`ameba` and `crystal tool format --check` must both be clean over the whole repo, no exceptions. Both are green as of this writing; do not commit around them. `ameba`'s `Lint/Formatting` rule runs the built-in formatter, which is why the two agree.
 
-As of Crystal 1.22.3 / ameba 1.7.0 the tracked tree does not pass either check:
+`.githooks/pre-commit` enforces this: it runs ameba over the repo and type-checks every `spec/*.cr` entry point with `--warnings all --error-on-warnings` (the shard has no binary entry point, so the specs are what pull in every source file). Commits that stage no `.cr`, `shard.yml`, `shard.lock`, or `.ameba.yml` skip the gate. Enable it once per clone:
 
-- `crystal tool format --check` reports changes in 7 files (`src/age/{age,format,stream,sha256,x25519,chacha20poly1305}.cr`, `spec/interop_spec.cr`) and exits 1. The formatter changed between the Crystal 1.20 the code targets and current versions.
-- `ameba` reports 46 failures: mostly `Lint/WhitespaceAroundMacroExpression` (24, all in the ChaCha20 `qr` macro), `Naming/BlockParameterName` (11, single-letter block params like `|i|`, `|t|`), plus a few `Lint/Formatting`. There is no `.ameba.yml`, so defaults apply.
+```sh
+git config core.hooksPath .githooks
+```
 
-Treat both as pre-existing. Match surrounding style instead of the linter; do not reformat unrelated files or rename single-letter block params, which are the house style in the crypto code and would bury a real diff. Just avoid adding new violations and keep `crystal spec` green.
+Two things to know about it: it inspects the working tree, not the staged snapshot, so unrelated unstaged work can block a commit and a post-staging fix must be re-staged; and `shards install` only installs ameba's source at `lib/ameba/bin/ameba.cr`, so the hook builds `lib/ameba/bin/ameba` itself on first run and reuses it after. CI runs the same lint via `crystal run lib/ameba/bin/ameba.cr`.
 
-`shards install` also rewrites the committed `shard.lock`: the committed file has `shards: {}` even though `shard.yml` declares `ameba` as a dev dependency, and installing adds ameba to the lock. Revert `shard.lock` unless you intend to commit that change.
+`.ameba.yml` disables exactly one rule, `Naming/BlockParameterName`, because single-letter block params (`|t|`, `|c|`, `|s|`, `|l|`) are how the crypto loops name their indices (see the comment in the file). Every other ameba finding was fixed in the source rather than excluded, so a new finding is always a real one: fix it, do not add per-file exclusions.
 
-CI invokes `bin/ameba`, but current `shards` does not create `bin/ameba`; it installs the source at `lib/ameba/bin/ameba.cr`. Use `ameba` from PATH or `crystal run lib/ameba/bin/ameba.cr`.
+`shard.lock` pins both dev dependencies (ameba 1.7.0 and `minitest` at krikri's fork commit). Commit lock changes only when you mean to move a pin; a plain `shards install` with an unrelated shard.yml edit can still rewrite it.
 
 ## Layout
 
@@ -49,6 +50,7 @@ CI invokes `bin/ameba`, but current `shards` does not create `bin/ameba`; it ins
 | `src/age/bech32.cr` | Bech32 for `age1...` and `AGE-SECRET-KEY-1...`. |
 | `spec/age_spec.cr` | Round-trip, validation, and failure-case specs. |
 | `spec/interop_spec.cr` + `spec/testdata/` | Decrypts a ciphertext produced by Go `age` v1.2.1 with a recorded key. |
+| `spec/support/minitest_helper.cr` | Requires `minitest/autorun` and the shard. Lives under `spec/support/` because ameba's `Lint/SpecFilename` only ignores that directory. |
 
 ## Encrypt / decrypt flow
 
@@ -95,16 +97,20 @@ Only single-recipient X25519 encryption exists: no scrypt/passphrase recipients,
 - Constant-time comparison is duplicated (`Age.constant_time_eq`, `ChaCha20Poly1305.constant_time_eq`). Prefer them over `==` for tags and MACs; do not unify them into a public helper without reason.
 - Poly1305 uses the 5x26-bit limb representation with the per-block `0x01` bit and RFC 8439 AEAD framing (empty AAD, `ciphertext || pad16 || LE64(0) || LE64(ct_len)`). Any edit here must be validated against the interop vector, not just round-trip specs: round-trip specs pass with symmetric bugs.
 
-## Specs
+## Specs (minitest, not stdlib Spec)
 
+- The suite runs on krikri's minitest fork, pinned in `shard.yml` as `weirdbricks/minitest.cr` tag `v1.8.2-weirdbricks.1` (lock: `1.8.2+git.commit.07ca8da`). Keep that pin in step with krikri; do not bump to upstream minitest, the fork carries krikri-specific additions.
+- Files still end in `_spec.cr` and still use `describe` / `it`, so `crystal spec` discovers and runs them: the fork's `require "minitest/autorun"` registers its reporter at process exit and no `Spec.run` is needed. Do not add `require "spec"`, and do not move specs to `*_test.cr` under `test/` unless you also change the hook, CI, and README.
+- Matchers are minitest's: `assert_equal expected, actual`, `refute_equal`, `assert`, `refute`, `assert_raises(Age::Error) do ... end`, `flunk` (which is `NoReturn`, so `flunk ... unless x` narrows `x`). There is no `.should`, no `expect_raises`, and no `fail`.
 - `crystal spec` is the source of truth and needs no network, no Go toolchain, and no `age` binary. Do not reintroduce specs that shell out to `age` (commit 4b6dd95 removed exactly that because CI lacked it).
 - `spec/testdata/go_test.age` was encrypted by Go `age` v1.2.1 with the identity in `go_test.key` (mode 600; it holds `# created:` / `# public key:` comment lines that the spec skips by filtering for the `AGE-SECRET-KEY-` prefix). Regenerating the key requires re-encrypting the `.age` file too, or the interop test fails.
-- Style: bare `describe Age do` / `describe ".keygen"` nesting, lowercase `it "..."` descriptions, `expect_raises(Age::Error)` for failure paths. Add new failure cases to `describe "key validation"`.
+- Style: bare `describe Age do` / `describe ".keygen"` nesting, lowercase `it "..."` descriptions, `assert_raises(Age::Error)` for failure paths. Add new failure cases to `describe "key validation"`.
+- Minitest derives a method name from each `it` string, so two identical descriptions in one `describe` are a compile error; keep them distinct.
 
 ## Repo conventions
 
 - Docs are plain Markdown with no em dashes (commit 3aca25f stripped them deliberately). Use commas, periods, or parentheses instead.
-- `CLAUDE.md` is gitignored and exists only as a pointer containing `@AGENTS.md`. This file is the canonical instruction set; record new knowledge here. Note that `AGENTS.md` itself is currently untracked in git.
+- `CLAUDE.md` is gitignored and exists only as a pointer containing `@AGENTS.md`. This file is the canonical instruction set; record new knowledge here.
 - Version lives in `shard.yml`; releases are cut by pushing a `v*` tag (`.github/workflows/release.yml` runs the specs, then creates a GitHub release). CI (`.github/workflows/ci.yml`) runs lint + spec on `main`/`master` against Crystal `latest` and `nightly`. Keep the `shard.yml` version in sync with the tag.
 - The README is the entire user-facing surface, documenting only `keygen`, `keypair_from_secret`, `encrypt`, `decrypt`, `decrypt_string`, and the three key types. Update it when the public API changes.
 - Downstream consumer: `dirless-cli` generates keypairs during node enrollment and stores the secret key at `/etc/dirless/age.key`, so the public API and the `Age::Error` contract are depended on externally.

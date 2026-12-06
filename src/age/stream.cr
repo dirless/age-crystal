@@ -12,17 +12,17 @@ module Age
       output = IO::Memory.new
       output.write(nonce)
 
-      offset  = 0
+      offset = 0
       counter = 0_i64
 
       loop do
         chunk_end = {offset + CHUNK_SIZE, plaintext.size}.min
-        chunk     = plaintext[offset, chunk_end - offset]
-        is_last   = chunk_end >= plaintext.size
+        chunk = plaintext[offset, chunk_end - offset]
+        is_last = chunk_end >= plaintext.size
 
         output.write(ChaCha20Poly1305.encrypt(stream_key, chunk_nonce(counter, is_last), chunk))
 
-        offset  = chunk_end
+        offset = chunk_end
         counter += 1
         break if is_last
       end
@@ -33,21 +33,21 @@ module Age
     def self.decrypt(file_key : Bytes, ciphertext : Bytes) : Bytes
       raise Age::Error.new("STREAM ciphertext too short") if ciphertext.size < 16
 
-      nonce      = ciphertext[0, 16]
+      nonce = ciphertext[0, 16]
       stream_key = HKDF.sha256(file_key, nonce, "payload".to_slice, 32)
-      data       = ciphertext[16, ciphertext.size - 16]
+      data = ciphertext[16, ciphertext.size - 16]
 
-      output           = IO::Memory.new
-      offset           = 0
-      counter          = 0_i64
-      chunk_with_tag   = CHUNK_SIZE + ChaCha20Poly1305::TAG_SIZE
+      output = IO::Memory.new
+      offset = 0
+      counter = 0_i64
+      chunk_with_tag = CHUNK_SIZE + ChaCha20Poly1305::TAG_SIZE
 
       loop do
-        remaining     = data.size - offset
-        is_last       = remaining <= chunk_with_tag
+        remaining = data.size - offset
+        is_last = remaining <= chunk_with_tag
 
         chunk_len = is_last ? remaining : chunk_with_tag
-        chunk     = data[offset, chunk_len]
+        chunk = data[offset, chunk_len]
 
         begin
           output.write(ChaCha20Poly1305.decrypt(stream_key, chunk_nonce(counter, is_last), chunk))
@@ -55,7 +55,7 @@ module Age
           raise Age::Error.new("Decryption failed: stream authentication error")
         end
 
-        offset  += chunk_len
+        offset += chunk_len
         counter += 1
         break if is_last
       end
@@ -67,14 +67,14 @@ module Age
     private def self.chunk_nonce(counter : Int64, last : Bool) : Bytes
       n = Bytes.new(12)
       # Bytes 0–2 are always zero for a 64-bit counter (fits in bytes 3–10)
-      n[3]  = ((counter >> 56) & 0xff).to_u8
-      n[4]  = ((counter >> 48) & 0xff).to_u8
-      n[5]  = ((counter >> 40) & 0xff).to_u8
-      n[6]  = ((counter >> 32) & 0xff).to_u8
-      n[7]  = ((counter >> 24) & 0xff).to_u8
-      n[8]  = ((counter >> 16) & 0xff).to_u8
-      n[9]  = ((counter >> 8)  & 0xff).to_u8
-      n[10] = (counter         & 0xff).to_u8
+      n[3] = ((counter >> 56) & 0xff).to_u8
+      n[4] = ((counter >> 48) & 0xff).to_u8
+      n[5] = ((counter >> 40) & 0xff).to_u8
+      n[6] = ((counter >> 32) & 0xff).to_u8
+      n[7] = ((counter >> 24) & 0xff).to_u8
+      n[8] = ((counter >> 16) & 0xff).to_u8
+      n[9] = ((counter >> 8) & 0xff).to_u8
+      n[10] = (counter & 0xff).to_u8
       n[11] = last ? 0x01_u8 : 0x00_u8
       n
     end

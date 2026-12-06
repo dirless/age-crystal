@@ -81,10 +81,10 @@ module Age
 
         # Check if this line starts with "--- "
         if nl - pos >= 4 &&
-           data[pos]     == 45_u8 &&  # '-'
-           data[pos + 1] == 45_u8 &&  # '-'
-           data[pos + 2] == 45_u8 &&  # '-'
-           data[pos + 3] == 32_u8     # ' '
+           data[pos] == 45_u8 &&     # '-'
+           data[pos + 1] == 45_u8 && # '-'
+           data[pos + 2] == 45_u8 && # '-'
+           data[pos + 3] == 32_u8    # ' '
           header_end = nl < data.size ? nl + 1 : nl
           body_start = nl < data.size ? nl + 1 : data.size
           return {String.new(data[0, header_end]), data[body_start, data.size - body_start]}
@@ -113,11 +113,9 @@ module Age
     end
 
     def self.b64_decode(s : String) : Bytes
-      begin
-        Base64.decode(s)
-      rescue e : Base64::Error
-        raise Age::Error.new("Invalid base64: #{e.message}")
-      end
+      Base64.decode(s)
+    rescue e : Base64::Error
+      raise Age::Error.new("Invalid base64: #{e.message}")
     end
   end
 end

@@ -1,0 +1,14 @@
+# Ameba configuration for age-crystal.
+#
+# The goal is a clean `ameba` over the whole repo so .githooks/pre-commit can
+# gate on it. Rules are disabled only where this codebase's deliberate style
+# conflicts with them; every other finding is fixed in the source, so a new
+# offense is a real finding. For a rule's details:
+# `crystal run lib/ameba/bin/ameba.cr --only RuleName`.
+
+# Single-letter block parameters name the index, limb, counter, or byte a crypto
+# loop walks: |t| in the SHA-256 rounds and the X25519 ladder, |c| in the Bech32
+# charset walk, |l| for a header line, |s| for a stanza. Longer
+# names make the arithmetic harder to read against the RFC being implemented.
+Naming/BlockParameterName:
+  Enabled: false

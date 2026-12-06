@@ -111,7 +111,7 @@ module Age
       # Produce final hash value (big-endian)
       result = Bytes.new(32)
       (0...8).each do |i|
-        result[i * 4]     = (h[i] >> 24).to_u8!
+        result[i * 4] = (h[i] >> 24).to_u8!
         result[i * 4 + 1] = (h[i] >> 16).to_u8!
         result[i * 4 + 2] = (h[i] >> 8).to_u8!
         result[i * 4 + 3] = h[i].to_u8!

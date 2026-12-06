@@ -7,14 +7,14 @@
 
 module Age
   module ChaCha20Poly1305
-    TAG_SIZE  = 16
+    TAG_SIZE  =            16
     LIMB_MASK = 0x3ffffff_u64
 
     # Encrypt plaintext. Returns ciphertext || 16-byte Poly1305 tag.
     def self.encrypt(key : Bytes, nonce : Bytes, plaintext : Bytes) : Bytes
-      block0     = chacha20_block(key, nonce, 0_u32)
+      block0 = chacha20_block(key, nonce, 0_u32)
       ciphertext = chacha20_encrypt(key, nonce, 1_u32, plaintext)
-      tag    = poly1305_mac(block0[0, 32], aead_mac_data(ciphertext))
+      tag = poly1305_mac(block0[0, 32], aead_mac_data(ciphertext))
       result = Bytes.new(ciphertext.size + TAG_SIZE)
       ciphertext.copy_to(result)
       tag.copy_to(result + ciphertext.size)
@@ -25,9 +25,9 @@ module Age
     def self.decrypt(key : Bytes, nonce : Bytes, ciphertext : Bytes) : Bytes
       raise Age::Error.new("Ciphertext too short for ChaCha20-Poly1305") if ciphertext.size < TAG_SIZE
       data = ciphertext[0, ciphertext.size - TAG_SIZE]
-      tag  = ciphertext[ciphertext.size - TAG_SIZE, TAG_SIZE]
+      tag = ciphertext[ciphertext.size - TAG_SIZE, TAG_SIZE]
 
-      block0       = chacha20_block(key, nonce, 0_u32)
+      block0 = chacha20_block(key, nonce, 0_u32)
       expected_tag = poly1305_mac(block0[0, 32], aead_mac_data(data))
       raise Age::Error.new("Decryption failed: authentication tag mismatch") unless constant_time_eq(tag, expected_tag)
 
@@ -37,10 +37,10 @@ module Age
     # ==================== ChaCha20 ====================
 
     private macro qr(a, b, c, d)
-      {{a}} &+= {{b}}; {{d}} ^= {{a}}; {{d}} = {{d}}.rotate_left(16)
-      {{c}} &+= {{d}}; {{b}} ^= {{c}}; {{b}} = {{b}}.rotate_left(12)
-      {{a}} &+= {{b}}; {{d}} ^= {{a}}; {{d}} = {{d}}.rotate_left(8)
-      {{c}} &+= {{d}}; {{b}} ^= {{c}}; {{b}} = {{b}}.rotate_left(7)
+      {{ a }} &+= {{ b }}; {{ d }} ^= {{ a }}; {{ d }} = {{ d }}.rotate_left(16)
+      {{ c }} &+= {{ d }}; {{ b }} ^= {{ c }}; {{ b }} = {{ b }}.rotate_left(12)
+      {{ a }} &+= {{ b }}; {{ d }} ^= {{ a }}; {{ d }} = {{ d }}.rotate_left(8)
+      {{ c }} &+= {{ d }}; {{ b }} ^= {{ c }}; {{ b }} = {{ b }}.rotate_left(7)
     end
 
     private def self.chacha20_block(key : Bytes, nonce : Bytes, counter : UInt32) : Bytes
@@ -53,10 +53,10 @@ module Age
 
       w = s.dup
       10.times do
-        qr(w[0], w[4], w[8],  w[12]); qr(w[1], w[5], w[9],  w[13])
+        qr(w[0], w[4], w[8], w[12]); qr(w[1], w[5], w[9], w[13])
         qr(w[2], w[6], w[10], w[14]); qr(w[3], w[7], w[11], w[15])
         qr(w[0], w[5], w[10], w[15]); qr(w[1], w[6], w[11], w[12])
-        qr(w[2], w[7], w[8],  w[13]); qr(w[3], w[4], w[9],  w[14])
+        qr(w[2], w[7], w[8], w[13]); qr(w[3], w[4], w[9], w[14])
       end
 
       r = Bytes.new(64)
@@ -83,9 +83,9 @@ module Age
     # Build RFC 8439 §2.8 AEAD MAC input for empty AAD:
     # ciphertext || pad16(ciphertext) || LE64(0) || LE64(len(ciphertext))
     private def self.aead_mac_data(ciphertext : Bytes) : Bytes
-      pad  = (16 - ciphertext.size % 16) % 16
-      size = ciphertext.size + pad + 16  # 16 = 8 bytes LE64(0) + 8 bytes LE64(ct_len)
-      buf  = Bytes.new(size, 0_u8)
+      pad = (16 - ciphertext.size % 16) % 16
+      size = ciphertext.size + pad + 16 # 16 = 8 bytes LE64(0) + 8 bytes LE64(ct_len)
+      buf = Bytes.new(size, 0_u8)
       ciphertext.copy_to(buf)
       ct_len = ciphertext.size.to_u64
       8.times { |i| buf[ciphertext.size + pad + 8 + i] = ((ct_len >> (8 * i)) & 0xff_u64).to_u8 }
@@ -149,9 +149,9 @@ module Age
       c3 = v3 + u32_le(s, 12).to_u64 + (c2 >> 32)
 
       tag = Bytes.new(16)
-      put_u32_le(tag, 0,  c0.to_u32!)
-      put_u32_le(tag, 4,  c1.to_u32!)
-      put_u32_le(tag, 8,  c2.to_u32!)
+      put_u32_le(tag, 0, c0.to_u32!)
+      put_u32_le(tag, 4, c1.to_u32!)
+      put_u32_le(tag, 8, c2.to_u32!)
       put_u32_le(tag, 12, c3.to_u32!)
       tag
     end
@@ -169,9 +169,9 @@ module Age
       out = StaticArray(UInt64, 5).new(0_u64)
       carry = 0_u64
       5.times do |i|
-        t       = u[i] &+ carry
-        out[i]  = t & LIMB_MASK
-        carry   = t >> 26
+        t = u[i] &+ carry
+        out[i] = t & LIMB_MASK
+        carry = t >> 26
       end
       # Fold final carry back (2^130 ≡ 5)
       out[0] &+= carry * 5
@@ -191,7 +191,7 @@ module Age
     end
 
     private def self.put_u32_le(data : Bytes, off : Int, v : UInt32) : Nil
-      data[off]     = v.to_u8!
+      data[off] = v.to_u8!
       data[off + 1] = (v >> 8).to_u8!
       data[off + 2] = (v >> 16).to_u8!
       data[off + 3] = (v >> 24).to_u8!

@@ -90,13 +90,13 @@ module Age
         end
         swap = k_t
 
-        a  = add(x2, z2)
+        a = add(x2, z2)
         aa = mul(a, a)
-        b  = sub(x2, z2)
+        b = sub(x2, z2)
         bb = mul(b, b)
-        e  = sub(aa, bb)
-        c  = add(x3, z3)
-        d  = sub(x3, z3)
+        e = sub(aa, bb)
+        c = add(x3, z3)
+        d = sub(x3, z3)
         da = mul(d, a)
         cb = mul(c, b)
         s1 = add(da, cb)

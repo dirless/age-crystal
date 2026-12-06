@@ -1,20 +1,19 @@
-require "spec"
-require "../src/age-crystal"
+require "./support/minitest_helper"
 
 describe Age do
   describe ".keygen" do
     it "returns a keypair with correct key formats" do
       keypair = Age.keygen
-      keypair.public_key.value.should start_with("age1")
-      keypair.secret_key.value.should start_with("AGE-SECRET-KEY-1")
+      assert keypair.public_key.value.starts_with?("age1")
+      assert keypair.secret_key.value.starts_with?("AGE-SECRET-KEY-1")
     end
 
     it "generates unique keypairs on each call" do
       keypairs = Array.new(5) { Age.keygen }
       public_keys = keypairs.map(&.public_key.value)
       secret_keys = keypairs.map(&.secret_key.value)
-      public_keys.uniq.size.should eq(5)
-      secret_keys.uniq.size.should eq(5)
+      assert_equal 5, public_keys.uniq.size
+      assert_equal 5, secret_keys.uniq.size
     end
   end
 
@@ -24,10 +23,10 @@ describe Age do
       plaintext = "hello from dirless 🦝".to_slice
 
       ciphertext = Age.encrypt(plaintext, keypair.public_key)
-      ciphertext.should_not eq(plaintext)
+      refute_equal plaintext, ciphertext
 
       recovered = Age.decrypt(ciphertext, keypair.secret_key)
-      recovered.should eq(plaintext)
+      assert_equal plaintext, recovered
     end
 
     it "round-trips a string via decrypt_string" do
@@ -35,7 +34,7 @@ describe Age do
       message = "envelope encryption is great"
 
       ciphertext = Age.encrypt(message, keypair.public_key)
-      Age.decrypt_string(ciphertext, keypair.secret_key).should eq(message)
+      assert_equal message, Age.decrypt_string(ciphertext, keypair.secret_key)
     end
 
     it "round-trips empty data" do
@@ -44,13 +43,13 @@ describe Age do
 
       ciphertext = Age.encrypt(plaintext, keypair.public_key)
       recovered = Age.decrypt(ciphertext, keypair.secret_key)
-      recovered.should eq(plaintext)
+      assert_equal plaintext, recovered
     end
 
     it "round-trips empty string via decrypt_string" do
       keypair = Age.keygen
       ciphertext = Age.encrypt("", keypair.public_key)
-      Age.decrypt_string(ciphertext, keypair.secret_key).should eq("")
+      assert_equal "", Age.decrypt_string(ciphertext, keypair.secret_key)
     end
 
     it "round-trips large data (1 MB)" do
@@ -59,7 +58,7 @@ describe Age do
 
       ciphertext = Age.encrypt(plaintext, keypair.public_key)
       recovered = Age.decrypt(ciphertext, keypair.secret_key)
-      recovered.should eq(plaintext)
+      assert_equal plaintext, recovered
     end
 
     it "round-trips binary data with null bytes and non-UTF8 content" do
@@ -69,7 +68,7 @@ describe Age do
 
       ciphertext = Age.encrypt(plaintext, keypair.public_key)
       recovered = Age.decrypt(ciphertext, keypair.secret_key)
-      recovered.should eq(plaintext)
+      assert_equal plaintext, recovered
     end
 
     it "produces different ciphertexts for the same plaintext and key" do
@@ -78,11 +77,11 @@ describe Age do
 
       ct1 = Age.encrypt(plaintext, keypair.public_key)
       ct2 = Age.encrypt(plaintext, keypair.public_key)
-      ct1.should_not eq(ct2)
+      refute_equal ct1, ct2
 
       # Both must still decrypt to the same plaintext
-      Age.decrypt_string(ct1, keypair.secret_key).should eq(plaintext)
-      Age.decrypt_string(ct2, keypair.secret_key).should eq(plaintext)
+      assert_equal plaintext, Age.decrypt_string(ct1, keypair.secret_key)
+      assert_equal plaintext, Age.decrypt_string(ct2, keypair.secret_key)
     end
 
     it "encrypt(String) and encrypt(Bytes) both produce decryptable output" do
@@ -92,8 +91,8 @@ describe Age do
       ct_string = Age.encrypt(message, keypair.public_key)
       ct_bytes = Age.encrypt(message.to_slice, keypair.public_key)
 
-      Age.decrypt_string(ct_string, keypair.secret_key).should eq(message)
-      Age.decrypt_string(ct_bytes, keypair.secret_key).should eq(message)
+      assert_equal message, Age.decrypt_string(ct_string, keypair.secret_key)
+      assert_equal message, Age.decrypt_string(ct_bytes, keypair.secret_key)
     end
 
     it "raises on wrong key" do
@@ -102,7 +101,7 @@ describe Age do
 
       ciphertext = Age.encrypt("secret", keypair.public_key)
 
-      expect_raises(Age::Error) do
+      assert_raises(Age::Error) do
         Age.decrypt(ciphertext, other.secret_key)
       end
     end
@@ -116,7 +115,7 @@ describe Age do
       mid = corrupted.size // 2
       corrupted[mid] = corrupted[mid] ^ 0xFF_u8
 
-      expect_raises(Age::Error) do
+      assert_raises(Age::Error) do
         Age.decrypt(corrupted, keypair.secret_key)
       end
     end
@@ -124,31 +123,31 @@ describe Age do
 
   describe "key validation" do
     it "rejects a bad public key" do
-      expect_raises(Age::Error) do
+      assert_raises(Age::Error) do
         Age::PublicKey.new("notavalidkey")
       end
     end
 
     it "rejects a bad secret key" do
-      expect_raises(Age::Error) do
+      assert_raises(Age::Error) do
         Age::SecretKey.new("notavalidkey")
       end
     end
 
     it "rejects an empty string as public key" do
-      expect_raises(Age::Error) do
+      assert_raises(Age::Error) do
         Age::PublicKey.new("")
       end
     end
 
     it "rejects an empty string as secret key" do
-      expect_raises(Age::Error) do
+      assert_raises(Age::Error) do
         Age::SecretKey.new("")
       end
     end
 
     it "rejects public key with only the prefix" do
-      expect_raises(Age::Error) do
+      assert_raises(Age::Error) do
         # "age1" alone is not a valid key — encryption should fail
         key = Age::PublicKey.new("age1")
         Age.encrypt("test", key)
@@ -156,7 +155,7 @@ describe Age do
     end
 
     it "rejects secret key with only the prefix" do
-      expect_raises(Age::Error) do
+      assert_raises(Age::Error) do
         # "AGE-SECRET-KEY-1" alone is not a valid key — decryption should fail
         keypair = Age.keygen
         ct = Age.encrypt("test", keypair.public_key)
@@ -168,7 +167,7 @@ describe Age do
     it "rejects a truncated public key" do
       keypair = Age.keygen
       truncated = keypair.public_key.value[0..10]
-      expect_raises(Age::Error) do
+      assert_raises(Age::Error) do
         key = Age::PublicKey.new(truncated)
         Age.encrypt("test", key)
       end
@@ -177,7 +176,7 @@ describe Age do
     it "rejects a public key with spaces" do
       keypair = Age.keygen
       spaced = keypair.public_key.value.insert(10, ' ')
-      expect_raises(Age::Error) do
+      assert_raises(Age::Error) do
         key = Age::PublicKey.new(spaced)
         Age.encrypt("test", key)
       end
