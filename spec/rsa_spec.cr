@@ -76,6 +76,23 @@ RSA_CIPHER_768 = "20c39f653fabaa31307dc9883ff99c5b53d72f45e53c0c0a186cea19fca346
                  "7666448a74e2f02f8f6e70c5914faf7b3cb2f7db13f1ec20731ae34e981ed16a" \
                  "ddb591850693445469d7c14db78c5847eba858a144abb3af9675f3b81458bbe3"
 
+# A 527-bit modulus: 66 bytes, the smallest size that fits an empty OAEP-SHA-256
+# message, with the top bit clear so the Montgomery setup cannot use the single
+# subtraction it uses for real keys. Provenance: the same throwaway Python script
+# (Miller-Rabin p and q, d = e^-1 mod lcm(p-1, q-1), hashlib OAEP, CPython
+# modexp), regenerated until the product came out below 2^527.
+RSA_N_TOP_CLEAR = "5492e447f5506f0569312013f065840fcdbf130674903064db8495f5082c2578" \
+                  "3473a4e75ab628c2dbed9c3e83c5ec0c95b71f99efb7c242c37b4dee71a4d9b2" \
+                  "9267"
+
+RSA_D_TOP_CLEAR = "41572fa96c9d14f940392508629d7bb75e0536a4b11fc953d2c98fb5bcf7a687" \
+                  "44530c97cf0b74a3eb189e23f2d9cf981b5a6eba8c7fe7e22d49a61a3d1df379" \
+                  "7759"
+
+RSA_CIPHER_TOP_CLEAR = "2ee1014ff96d5de42ae294a80e574718a67762d2cfe0431724871764db9f4e2b" \
+                       "401f52638b1ad690841d51c482890b811e10915028138d8e152acda4ea623c57" \
+                       "044d"
+
 private def rsa_hex(value : String) : Bytes
   value.hexbytes
 end
@@ -366,6 +383,24 @@ describe Age::RSA do
       assert_raises_message(Age::Error, "zero top limb") do
         Age::RSA.oaep_decrypt(padded, rsa_hex(RSA_D_768), rsa_hex(RSA_CIPHER_768), RSA_LABEL)
       end
+    end
+  end
+
+  describe "a modulus with the top bit clear" do
+    it "encrypts to the pinned ciphertext" do
+      ciphertext = Age::RSA.oaep_encrypt(
+        rsa_hex(RSA_N_TOP_CLEAR), rsa_hex(RSA_E), Bytes.empty, RSA_LABEL, rsa_hex(RSA_SEED))
+
+      assert_equal 66, ciphertext.size
+      assert_equal RSA_CIPHER_TOP_CLEAR, ciphertext.hexstring
+    end
+
+    it "decrypts a ciphertext made with that modulus" do
+      plaintext = Age::RSA.oaep_decrypt(
+        rsa_hex(RSA_N_TOP_CLEAR), rsa_hex(RSA_D_TOP_CLEAR),
+        rsa_hex(RSA_CIPHER_TOP_CLEAR), RSA_LABEL)
+
+      assert_equal 0, plaintext.size
     end
   end
 

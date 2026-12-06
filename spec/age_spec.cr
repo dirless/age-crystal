@@ -137,6 +137,22 @@ describe Age do
     end
   end
 
+  describe "recipient validation" do
+    it "rejects an empty recipient list" do
+      assert_raises_message(Age::Error, "At least one recipient") do
+        Age.encrypt("payload", [] of Age::Recipient)
+      end
+    end
+
+    it "rejects two passphrase recipients" do
+      recipients = [Age::ScryptRecipient.new("one", 8), Age::ScryptRecipient.new("two", 8)] of Age::Recipient
+
+      assert_raises_message(Age::Error, "only recipient") do
+        Age.encrypt("payload", recipients)
+      end
+    end
+  end
+
   describe "key validation" do
     it "rejects a bad public key" do
       assert_raises(Age::Error) do
@@ -235,6 +251,12 @@ describe "key handling" do
     assert_equal keypair.public_key.value, keypair.secret_key.public_key.value
   end
 
+  it "rejects a secret key whose payload is not 32 bytes" do
+    short = Age::SecretKey.new(Age::Bech32.encode("age-secret-key-", Bytes.new(31, 1_u8)).upcase)
+
+    assert_raises_message(Age::Error, "Invalid identity key length") { short.public_key }
+  end
+
   it "rejects keypair_from_secret on a malformed secret key" do
     assert_raises(Age::Error) { Age.keypair_from_secret("AGE-SECRET-KEY-1") }
     assert_raises(Age::Error) { Age.keypair_from_secret("not-a-key") }
@@ -311,5 +333,24 @@ describe "streaming API" do
     stop = header_end_offset(ciphertext)
     flunk "no footer found" unless stop
     assert_raises(Age::Error) { Age.decrypt(ciphertext[0, stop], keypair.secret_key) }
+  end
+
+  it "streams to an array of public keys" do
+    alice = Age.keygen
+    bob = Age.keygen
+    sealed = IO::Memory.new
+
+    Age.encrypt(IO::Memory.new("shared"), sealed, [alice.public_key, bob.public_key])
+
+    assert_equal "shared", Age.decrypt_string(sealed.to_slice, bob.secret_key)
+  end
+
+  it "streams to a single Recipient without an array" do
+    keypair = Age.keygen
+    sealed = IO::Memory.new
+
+    Age.encrypt(IO::Memory.new("wrapped"), sealed, Age::X25519Recipient.new(keypair.public_key))
+
+    assert_equal "wrapped", Age.decrypt_string(sealed.to_slice, keypair.secret_key)
   end
 end

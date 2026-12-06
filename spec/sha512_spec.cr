@@ -109,5 +109,9 @@ describe Age::SHA512 do
                    "bd05f0f1ba33e568b88fd2d970929b719ecbb152f58f130a407c8830604b70ca",
         context.final.hexstring
     end
+
+    it "rejects a digest buffer that is too small" do
+      assert_raises(IndexError) { Age::SHA512::Context.new.final(Bytes.new(Age::SHA512::DIGEST_SIZE - 1)) }
+    end
   end
 end

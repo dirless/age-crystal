@@ -102,6 +102,10 @@ describe Age::SHA256 do
       assert_equal "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a",
         context.final.hexstring
     end
+
+    it "rejects a digest buffer that is too small" do
+      assert_raises(IndexError) { Age::SHA256::Context.new.final(Bytes.new(Age::SHA256::DIGEST_SIZE - 1)) }
+    end
   end
 end
 
@@ -194,6 +198,16 @@ describe Age::HKDF do
       assert_equal "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d" \
                    "9d",
         output.hexstring
+    end
+
+    it "rejects a negative length and a length past 255 blocks" do
+      assert_raises_message(ArgumentError, "must not be negative") do
+        Age::HKDF.sha256(Bytes.new(0), Bytes.new(0), Bytes.new(0), -1)
+      end
+
+      assert_raises_message(ArgumentError, "exceeds 255 * HashLen") do
+        Age::HKDF.sha256(Bytes.new(0), Bytes.new(0), Bytes.new(0), 255 * Age::SHA256::DIGEST_SIZE + 1)
+      end
     end
   end
 end

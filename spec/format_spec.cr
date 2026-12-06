@@ -139,7 +139,12 @@ describe Age::Format do
         100_000.times { io << "-> X25519 a\n" }
         io << "--- aaaa\n"
       end
-      assert_raises(Age::Error) { Age::Format.read_header(IO::Memory.new(big)) }
+
+      # The message is what pins the cap: without it a later parse failure
+      # would satisfy the assertion just as well.
+      assert_raises_message(Age::Error, "header too large") do
+        Age::Format.read_header(IO::Memory.new(big))
+      end
     end
   end
 

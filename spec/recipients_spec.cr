@@ -45,6 +45,20 @@ class TwoStanzaRecipient < Age::Recipient
 end
 
 describe Age::X25519Recipient do
+  describe "#initialize" do
+    it "rejects a key that is valid bech32 under the wrong HRP" do
+      wrong_hrp = Age::PublicKey.new(Age::Bech32.encode("age1", Bytes.new(32, 7_u8)))
+
+      assert_raises_message(Age::Error, "Invalid recipient key HRP") { Age::X25519Recipient.new(wrong_hrp) }
+    end
+
+    it "rejects a payload that is not 32 bytes" do
+      short = Age::PublicKey.new(Age::Bech32.encode("age", Bytes.new(31, 7_u8)))
+
+      assert_raises_message(Age::Error, "Invalid recipient public key length") { Age::X25519Recipient.new(short) }
+    end
+  end
+
   describe "#wrap" do
     it "produces a single-argument X25519 stanza with a 32-byte body" do
       recipient = Age::X25519Recipient.new(Age.keygen.public_key)
@@ -186,6 +200,12 @@ describe Age::ScryptRecipient do
     end
   end
 
+  describe "#initialize" do
+    it "rejects a work factor below 1" do
+      assert_raises(ArgumentError) { Age::ScryptRecipient.new("passphrase", 0) }
+    end
+  end
+
   describe "#scrypt?" do
     it "is true, so the caller can keep the stanza alone in the header" do
       assert Age::ScryptRecipient.new("passphrase", 8).scrypt?
@@ -252,6 +272,25 @@ describe Age::ScryptIdentity do
       assert_raises_message(Age::Error, "invalid scrypt work factor") do
         Age::ScryptIdentity.new("passphrase").unwrap([bad])
       end
+    end
+
+    it "raises on a work factor below 1" do
+      stanza = Age::ScryptRecipient.new("passphrase", 10).wrap(Random::Secure.random_bytes(Age::FILE_KEY_SIZE))
+      bad = Age::Format::Stanza.new("scrypt", [stanza.args[0], "0"], stanza.body)
+
+      assert_raises_message(Age::Error, "invalid scrypt work factor") do
+        Age::ScryptIdentity.new("passphrase").unwrap([bad])
+      end
+    end
+
+    it "raises on a salt that is not valid base64" do
+      bad = Age::Format::Stanza.new("scrypt", ["!!!!", "10"], Bytes.new(32))
+
+      assert_raises(Age::Error) { Age::ScryptIdentity.new("passphrase").unwrap([bad]) }
+    end
+
+    it "rejects a maximum work factor below 1" do
+      assert_raises(ArgumentError) { Age::ScryptIdentity.new("passphrase", max_log_n: 0) }
     end
 
     it "raises on a salt that is not 16 bytes" do

@@ -93,6 +93,33 @@ describe Age::ChaCha20Poly1305 do
     end
   end
 
+  describe "parameter checks" do
+    it "rejects a key that is not 32 bytes" do
+      assert_raises_message(Age::Error, "key must be 32 bytes") do
+        Age::ChaCha20Poly1305.encrypt(Bytes.new(31), ZERO_AEAD_NONCE, Bytes.empty)
+      end
+    end
+
+    it "rejects a nonce that is not 12 bytes" do
+      assert_raises_message(Age::Error, "nonce must be 12 bytes") do
+        Age::ChaCha20Poly1305.encrypt(ZERO_AEAD_KEY, Bytes.new(11), Bytes.empty)
+      end
+    end
+
+    it "rejects a Poly1305 key that is not 32 bytes" do
+      assert_raises_message(Age::Error, "Poly1305 key must be 32 bytes") do
+        Age::Poly1305::State.new(Bytes.new(31))
+      end
+    end
+
+    it "rejects a Poly1305 output buffer that cannot hold the tag" do
+      state = Age::Poly1305::State.new(POLY_KEY)
+      state.update(POLY_MESSAGE.to_slice)
+
+      assert_raises(Age::Error) { state.final(Bytes.new(15)) }
+    end
+  end
+
   describe "output buffer overloads" do
     it "writes the same ciphertext as the allocating overload" do
       [0, 1, 16, 17, 64, 1000].each do |size|

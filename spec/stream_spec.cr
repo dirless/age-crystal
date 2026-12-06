@@ -31,6 +31,22 @@ describe Age::Stream do
       assert_raises(Age::Error) { Age::Stream.decrypt(FILE_KEY, sealed[0, sealed.size - 1]) }
     end
 
+    it "rejects bytes appended after the final chunk" do
+      sealed = Age::Stream.encrypt(FILE_KEY, "payload".to_slice)
+      extended = Bytes.new(sealed.size + 1)
+      sealed.copy_to(extended)
+      extended[sealed.size] = 0x00_u8
+
+      assert_raises(Age::Error) { Age::Stream.decrypt(FILE_KEY, extended) }
+    end
+
+    it "reports the sealed size the encryptor allocates" do
+      assert_equal 32, Age::Stream.sealed_size(0)
+      assert_equal 33, Age::Stream.sealed_size(1)
+      assert_equal 16 + 16 + 64 * 1024, Age::Stream.sealed_size(64 * 1024)
+      assert_equal 16 + 2 * 16 + 64 * 1024 + 1, Age::Stream.sealed_size(64 * 1024 + 1)
+    end
+
     it "rejects a corrupted chunk" do
       sealed = Age::Stream.encrypt(FILE_KEY, Bytes.new(200_000))
       corrupted = sealed.dup

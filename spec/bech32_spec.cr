@@ -41,6 +41,12 @@ describe Age::Bech32 do
       assert_raises(Age::Error) { Age::Bech32.decode("age1" + "b" * 58) }
     end
 
+    it "rejects a non-printable character" do
+      assert_raises_message(Age::Error, "Invalid bech32 character code") do
+        Age::Bech32.decode("age1qqqqqq\u0001")
+      end
+    end
+
     it "rejects a missing separator" do
       assert_raises(Age::Error) { Age::Bech32.decode("ageqqqqqqq") }
     end

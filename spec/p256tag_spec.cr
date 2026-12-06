@@ -65,6 +65,12 @@ describe Age::P256TagRecipient do
     assert_raises(Age::Error) { Age::P256TagRecipient.new(P256TAG_EXAMPLE_RECIPIENT.upcase) }
   end
 
+  it "rejects a file key that is not 16 bytes" do
+    _identity, recipient = p256tag_keypair
+
+    assert_raises(ArgumentError) { recipient.wrap(Bytes.new(15)) }
+  end
+
   it "wraps a file key into the three-argument stanza" do
     _identity, recipient = p256tag_keypair
     file_key = Random::Secure.random_bytes(Age::FILE_KEY_SIZE)
