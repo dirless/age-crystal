@@ -7,9 +7,22 @@ require "../src/age-crystal"
 #   crystal build --release -o /tmp/age-bench bench/bench.cr && /tmp/age-bench
 #
 # Latency is the best of three runs, per operation. Throughput is the payload
-# size over that latency, so it reports the same measurement in MiB/s. Nothing
-# here asserts a threshold: numbers move with the machine, so this stays a
-# manual tool.
+# size over that latency, so it reports the same measurement in MiB/s.
+#
+# Thresholds are opt in, because absolute numbers move with the machine and a
+# budget that is safe on a shared CI runner fails on a busy one. Set
+# AGE_BENCH_MAX_US to a semicolon separated list of "label=microseconds" pairs
+# to turn this into a regression gate; any overrun exits non-zero. Use it on a
+# stable runner, for example:
+#
+#   AGE_BENCH_MAX_US="X25519 scalarmult=80;encrypt 1 MiB=4000;SHA-256 1 MiB=2000" \
+#     /tmp/age-bench
+
+# Every measurement, in microseconds, keyed by the printed label, so the
+# optional budget check at the end can look them up.
+module BenchBudgets
+  TIMINGS = {} of String => Float64
+end
 
 private def measure(label : String, iterations : Int32, &) : Float64
   yield
@@ -18,6 +31,7 @@ private def measure(label : String, iterations : Int32, &) : Float64
     seconds = Benchmark.measure { iterations.times { yield } }.real / iterations
     best = seconds if seconds < best
   end
+  BenchBudgets::TIMINGS[label] = best * 1_000_000
   puts "#{label.ljust(30)} #{(best * 1_000_000).round(1).to_s.rjust(9)} us"
   best
 end
@@ -66,3 +80,36 @@ report_throughput("decrypt", 1.0, timings["decrypt 1 MiB"])
 report_throughput("ChaCha20-Poly1305", 1.0, timings["ChaCha20-Poly1305"])
 report_throughput("SHA-256", 1.0, timings["SHA-256"])
 report_throughput("HMAC-SHA-256", 1.0, timings["HMAC-SHA-256"])
+
+# The optional gate: no budgets set means the run stays a report.
+budgets = ENV["AGE_BENCH_MAX_US"]?
+if budgets
+  puts
+  puts "budgets (AGE_BENCH_MAX_US)"
+  exceeded = [] of String
+  budgets.split(';').each do |entry|
+    next if entry.empty?
+
+    parts = entry.split('=', 2)
+    unless parts.size == 2
+      abort "AGE_BENCH_MAX_US: expected label=microseconds, got #{entry.inspect}"
+    end
+
+    label = parts[0]
+    budget = parts[1].to_f?
+    unless budget
+      abort "AGE_BENCH_MAX_US: #{parts[1].inspect} is not a number in #{entry.inspect}"
+    end
+
+    measured = BenchBudgets::TIMINGS[label]?
+    unless measured
+      abort "AGE_BENCH_MAX_US: no measurement labelled #{label.inspect}"
+    end
+
+    verdict = measured <= budget ? "ok" : "OVER"
+    puts "#{label.ljust(30)} #{measured.round(1).to_s.rjust(9)} us <= #{budget.round(1)} us  #{verdict}"
+    exceeded << label if measured > budget
+  end
+
+  abort "bench budget exceeded: #{exceeded.join(", ")}" unless exceeded.empty?
+end

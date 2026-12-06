@@ -13,8 +13,10 @@ Every cryptographic primitive is hand-written in Crystal: SHA-256, HMAC-SHA256, 
 ```sh
 shards install                      # installs dev dependencies ameba and minitest into lib/
 crystal spec                        # full suite (~7s, run by minitest)
-AGE_SLOW_TESTS=1 crystal spec       # adds the RFC 7748 1M vector and the default-work-factor passphrase fixture
+AGE_SLOW_TESTS=1 crystal spec --release   # RFC 7748 1M vector + logN 18 fixture; debug takes tens of minutes
+AGE_FUZZ_ITERATIONS=20000 crystal spec spec/fuzz_spec.cr   # long fuzz corpus (nightly job)
 crystal build --release -o /tmp/age-bench bench/bench.cr && /tmp/age-bench   # hot-path latency
+AGE_BENCH_MAX_US="X25519 scalarmult=80;encrypt 1 MiB=4000" /tmp/age-bench    # opt-in regression gate
 crystal spec spec/interop_spec.cr   # single file
 crystal build --no-codegen src/age-crystal.cr   # fast type check, no binary
 crystal tool format --check         # CI lint step
@@ -47,19 +49,29 @@ Two things to know about it: it inspects the working tree, not the staged snapsh
 | `src/age/format.cr` | age header serialisation/parsing, the header/body byte split, and `read_header(IO)` for streaming decrypt. |
 | `src/age/recipients.cr` | `Recipient` / `Identity` abstractions plus the X25519, scrypt and raw-stanza implementations. |
 | `src/age/armor.cr` | ASCII armor: `encode`, `detect`, streaming `Reader` and `Writer`. |
-| `src/age/ssh.cr` | ssh-ed25519 (Edwards to Montgomery conversion + tweaked ECDH) and ssh-rsa (OAEP) recipients, encryption only. |
+| `src/age/ssh.cr` | ssh-ed25519 (Edwards to Montgomery conversion + tweaked ECDH) and ssh-rsa (OAEP) recipients, both directions, plus `openssh-key-v1` private key parsing. |
 | `src/age/rsa.cr` | Pure Crystal RSAES-OAEP: SHA-256 MGF1 and UInt32-limb Montgomery modexp, no BigInt. |
 | `src/age/scrypt.cr` | RFC 7914 scrypt and the age passphrase key derivation. |
-| `src/age/secure.cr` | `Age::Secure.zeroize`, the best-effort secret wipe. |
+| `src/age/secure.cr` | `Age::Secure.zeroize`, the volatile-memset secret wipe. |
 | `src/age/stream.cr` | STREAM chunking (64 KiB ChaCha20-Poly1305 chunks) over `IO`, with `Bytes` wrappers. |
 | `src/age/chacha20poly1305.cr` | RFC 8439 AEAD: ChaCha20, Poly1305, AEAD framing. |
 | `src/age/x25519.cr` | RFC 7748 Montgomery ladder over 5x51-bit limbs (branch free, heap free). |
-| `src/age/hkdf.cr`, `hmac.cr`, `sha256.cr` | RFC 5869 / 2104 / FIPS 180-4, streaming. |
+| `src/age/hkdf.cr`, `hmac.cr`, `sha256.cr`, `sha512.cr` | RFC 5869 / 2104 and FIPS 180-4 SHA-256 and SHA-512, streaming. |
 | `src/age/bech32.cr` | Bech32 for `age1...` and `AGE-SECRET-KEY-1...`. |
 | `src/age/constant_time.cr` | `Age::ConstantTime.eq`, the only constant-time comparison. |
+| `src/age/plugin.cr` | Client side of the `age-plugin` protocol: stanza-text framing, `recipient-v1` and `identity-v1` state machines, `Plugin::Recipient` and `Plugin::Identity`. |
+| `src/age/sha3.cr` | FIPS 202 Keccak: one shared sponge with SHA3-256, SHA3-512, SHAKE128 and SHAKE256 contexts. |
+| `src/age/mlkem.cr` | FIPS 203 ML-KEM-768: K-PKE, NTT, sampling, encode/decode, compress, encapsulate and decapsulate. |
+| `src/age/p256.cr` | NIST P-256 field and point arithmetic, scalar multiplication, compression, ECDH. |
+| `src/age/hpke.cr` | RFC 9180 base mode, with `P256Suite` (DHKEM(P-256)) and `XWingSuite` (MLKEM768-X25519). |
+| `src/age/p256tag.cr` | `p256tag` recipient and identity: HPKE to a P-256 hardware key, tagged with a truncated recipient hash. |
+| `src/age/mlkem768x25519.cr` | `mlkem768x25519` (X-Wing) recipient and identity, the post-quantum type. |
 | `spec/age_spec.cr` | Round-trip, validation, key-handling, and streaming specs. |
 | `spec/recipients_spec.cr`, `spec/scrypt_spec.cr`, `spec/rsa_spec.cr`, `spec/ssh_spec.cr`, `spec/armor_spec.cr`, `spec/integration_spec.cr` | Recipient/identity, scrypt, RSA-OAEP, SSH, armor, and public-API integration specs. |
 | `spec/fuzz_spec.cr` | Randomized `Age.decrypt` corpus asserting only `Age::Error` escapes. |
+| `spec/plugin_spec.cr`, `spec/secure_spec.cr`, `spec/constant_time_spec.cr` | Plugin framing and state machines (stub plugin, literal fixtures), volatile-wipe behaviour, and constant-time comparison. |
+| `spec/sha3_spec.cr`, `spec/mlkem_spec.cr`, `spec/p256_spec.cr`, `spec/hpke_spec.cr`, `spec/p256tag_spec.cr`, `spec/mlkem768x25519_spec.cr` | FIPS 202 digests, the NIST ML-KEM-768 KAT file, RFC 9180 A.5 P-256 vectors, and the recipient types (including the age spec's example identity and recipient). |
+| `.github/workflows/nightly.yml` | The slow checks: `AGE_SLOW_TESTS`, a 20,000-input fuzz run, the volatile-memset IR assertion, and opt-in bench budgets. |
 | `spec/x25519_spec.cr`, `spec/chacha20poly1305_spec.cr`, `spec/sha256_spec.cr`, `spec/bech32_spec.cr`, `spec/format_spec.cr`, `spec/stream_spec.cr` | Primitive conformance specs against published RFC, NIST, and BIP vectors. |
 | `spec/interop_spec.cr` + `spec/testdata/` | Recorded vectors from Go `age` v1.2.1, recorded vectors written by this shard, multi-recipient and ssh-stanza files, plus a live `age`-CLI check that skips when the binary is absent. |
 | `spec/support/minitest_helper.cr` | Requires `minitest/autorun` and the shard. Lives under `spec/support/` because ameba's `Lint/SpecFilename` only ignores that directory. |
@@ -68,9 +80,9 @@ Two things to know about it: it inspects the working tree, not the staged snapsh
 
 `Age.encrypt` (every overload funnels into `encrypt_unarmored`):
 
-1. Turn the arguments into an `Array(Recipient)` (`X25519Recipient`, `ScryptRecipient`, `SSH::Recipient`, or a caller-supplied `StanzaRecipient`). Reject an empty list, and reject an scrypt recipient mixed with any other recipient, because the age spec allows an scrypt stanza only as the sole stanza of a header.
+1. Turn the arguments into an `Array(Recipient)` (`X25519Recipient`, `ScryptRecipient`, `SSH::Recipient`, `Plugin::Recipient`, `P256TagRecipient`, `MLKEM768X25519Recipient`, or a caller-supplied `StanzaRecipient`). Reject an empty list, reject an scrypt recipient mixed with any other recipient, because the age spec allows an scrypt stanza only as the sole stanza of a header, and reject a post-quantum recipient mixed with a classical one, because that would downgrade the file to the classical recipient.
 2. `file_key` = 16 random bytes.
-3. `stanzas = recipients.map(&.wrap(file_key))`. Each wrap is type-specific: the X25519 stanza is ECDH plus HKDF over salt `ephemeral || recipient` and an all-zero-nonce AEAD; the scrypt stanza is `scrypt(passphrase, "age-encryption.org/v1/scrypt" || salt, 2^logN, r = 8, p = 1, 32)` and the same AEAD; the ssh stanzas live in `ssh.cr`.
+3. `stanzas = recipients.flat_map(&.wrap_all(file_key))`. `Recipient#wrap` produces one stanza and `wrap_all` defaults to `[wrap(file_key)]`; only a plugin recipient overrides it, because one plugin reply can carry several stanzas for the same file key. Each wrap is type-specific: the X25519 stanza is ECDH plus HKDF over salt `ephemeral || recipient` and an all-zero-nonce AEAD; the scrypt stanza is `scrypt(passphrase, "age-encryption.org/v1/scrypt" || salt, 2^logN, r = 8, p = 1, 32)` and the same AEAD; the ssh stanzas live in `ssh.cr`, the plugin ones in `plugin.cr`.
 4. Write `Format.write_header(stanzas, file_key)` to the output, then `Stream.encrypt(file_key, input, output)`.
 5. `Secure.zeroize(file_key)` in an `ensure`. Each wrap and unwrap wipes its own derived key material the same way.
 
@@ -85,7 +97,7 @@ With `armor: true` the output is wrapped in `Armor::Writer` before the header an
 
 The `Bytes` entry points are thin wrappers over `IO::Memory` around the same streaming code, so there is one path to keep correct. When the caller already holds both halves of a key pair, pass the `Keypair` to `decrypt` and it skips deriving the public key, which is one X25519 scalar multiplication.
 
-Adding a recipient type means adding a `Recipient`/`Identity` pair in `src/age/recipients.cr` or a sibling like `ssh.cr`; `src/age/age.cr` only deals in those abstractions.
+Adding a recipient type means adding a `Recipient`/`Identity` pair in `src/age/recipients.cr` or a sibling like `ssh.cr`, `p256tag.cr`, or `mlkem768x25519.cr`; `src/age/age.cr` only deals in those abstractions, so a new pair needs a `require` there and nothing else.
 
 ## Format pitfalls (these are load-bearing)
 
@@ -102,9 +114,30 @@ Adding a recipient type means adding a `Recipient`/`Identity` pair in `src/age/r
 - Passphrase bytes are kept in one slice for the lifetime of the recipient or identity. Nothing normalises the passphrase (the age spec does not ask for NFC), so two visually identical strings with different UTF-8 bytes are different passphrases.
 - ssh-ed25519 stanzas are not plain X25519: the shared secret is multiplied again by a tweak derived from the ssh public key (`HKDF-SHA256(ikm = empty, salt = ssh wire key, info = "age-encryption.org/v1/ssh-ed25519")`), and the HKDF salt for the wrap key uses the converted Montgomery key, not the ssh wire key. The tag is `SHA256(ssh wire key)[0, 4]` in unpadded base64. Both details are load-bearing for `age` CLI interop.
 - The Ed25519 to X25519 conversion is `u = (1 + y) / (1 - y) mod p` over the compressed y coordinate with the sign bit masked. `X25519.montgomery_from_ed25519` does it with the ladder's own field arithmetic; use that rather than a second implementation.
-- ssh-rsa is encryption only and deprecated upstream, kept for compatibility. `Age::RSA` implements OAEP with SHA-256 and a UInt32-limb Montgomery modexp, because the project forbids `BigInt`/libgmp.
-- SSH decryption is not implemented: an ed25519 private key has to be hashed with SHA-512 (not implemented here) and the OpenSSH `openssh-key-v1` container parsed. `Age.decrypt` skips ssh stanzas, which is what `spec/testdata/ssh_test.age` exercises.
+- ssh-rsa is deprecated upstream and kept for compatibility, in both directions. `Age::RSA` implements OAEP with SHA-256 and a UInt32-limb Montgomery modexp, because the project forbids `BigInt`/libgmp. Decryption uses the plain private exponent; the CRT parameters in the key blob are parsed past, not used.
+- SSH decryption derives the ed25519 identity scalar as `clamp(SHA-512(seed)[0, 32])` (`src/age/sha512.cr`), converts the public key with `X25519.montgomery_from_ed25519`, and reverses `wrap_ed25519` step for step: same tweak, same salt of `ephemeral || converted key`. The stanza tag is compared through `ConstantTime.eq` on the raw 4 bytes, and a non-matching tag is a quiet skip, like another recipient's X25519 stanza.
+- `SSH.parse_private_key` accepts only `cipher "none"` and `KDF "none"`, so passphrase-protected keys raise `Age::Error`. bcrypt_pbkdf is the missing piece; do not "support" those keys by ignoring the cipher name.
+- An ssh-ed25519 stanza whose tag matches but whose AEAD fails is swallowed so a later stanza can match; an ssh-rsa OAEP failure surfaces, because the tag already identified the key. `Age.decrypt` with `Age::SSH::Identity` therefore no longer skips ssh stanzas, and `spec/testdata/ssh_test.age` is exercised for the skip path by the X25519 identity instead.
 - `StanzaRecipient` is a passthrough: it returns the stanza handed to it and ignores the file key beyond a size check. Never claim it wraps anything on the caller's behalf.
+
+## Post-quantum and tagged recipients
+
+- `mlkem768x25519` is X-Wing: the identity is 32 bytes, expanded with `SHAKE256(seed, 96)` into the ML-KEM-768 seed pair and an X25519 scalar, and the recipient is the 1216-byte `ek || pk_X` concatenation. The shared secret is the X-Wing combiner over `ss_M || ss_X || ct_X || pk_X` with its fixed label, not a plain hash of the two secrets. Do not "simplify" the combiner.
+- `p256tag` is HPKE base mode with DHKEM(P-256, HKDF-SHA256) and a 4-byte tag derived as `HKDF-Extract(salt = "age-encryption.org/p256tag", ikm = enc || SHA-256(compressed recipient)[0, 4])[0, 4]`, compared with `ConstantTime.eq` before any AEAD work. The tag is the reason this type is linkable, which is the price of checking a stanza against a hardware key without touching it.
+- Both types must validate stanza shape before decrypting: exact argument count, canonical (unpadded) base64 via re-encoding, `enc` of 65 bytes (p256tag) or 1120 bytes (mlkem768x25519), and a body of exactly 32 bytes, to blunt partitioning oracle attacks. The specs require these rejections, so keep them even though `Format.b64_decode` is more permissive.
+- The tagged recipient types have no identity encoding in the spec: it "only defines the recipient encodings" and expects identities to live in plugins. `Age::P256TagIdentity` (`AGE-SECRET-KEY-TAG-1...`, a 32-byte P-256 scalar) is therefore this shard's own convention and is not portable to other implementations. `mlkem768x25519` identities are spec-defined (`AGE-SECRET-KEY-PQ-1...`).
+- Post-quantum recipients must not be mixed with classical ones: `Recipient#postquantum?` is true only for `MLKEM768X25519Recipient`, and `Age.encrypt` refuses a mixed list. Upstream enforces the same rule through its `postquantum` recipient label; decryption of a mixed header written elsewhere still works, because the identity simply skips stanzas that are not its own.
+- `Age::Bech32.decode` takes an optional `max_length` and the PQ types pass `nil`: BIP-173 caps a string at 90 characters, but the age spec drops that limit for key encodings, and an `age1pq` recipient is 1959 characters. Keep a single bech32 implementation; do not add a second decoder for long keys.
+- Upstream Go main has moved the tagged types to `p256tagv2` / `mlkem768p256tagv2` with a different label and a full-hash tag. The published v1.1.0 spec still documents the v1 forms implemented here, so a future update has to add the v2 types rather than rewrite these.
+
+## Plugin pitfalls
+
+- The `age-plugin` wire protocol is **not** bincode, whatever older notes in this repo said. Every message is a `-> <type> <args...>` line followed by an unpadded base64 body in 64-column lines, terminated by a line shorter than 64 columns (possibly empty), which is exactly the header stanza format reused from `internal/format`. `Age::Plugin::Framing` implements it; do not replace it with a binary framing.
+- `Plugin::Recipient#wrap` raises when the plugin returns zero or more than one stanza, because `Recipient#wrap` can carry only one. `#wrap_all` returns every stanza in plugin order, and `Age.encrypt` calls `wrap_all`, so multi-stanza plugins do work through the public API; use `wrap_all` directly if you are assembling a header yourself.
+- The client drives `recipient-v1` and `identity-v1` with the mandatory `grease-<hex>` no-op, answers `ok` or `unsupported` per message, and rejects duplicate file keys. Interactive messages (`msg`, `request-secret`, `request-public`, `confirm`) are answered `fail` and then raise, because nothing in this shard can prompt; that is why passphrase-protected plugin identities do not work unattended.
+- The `extension-labels` / `labels` extension is not requested, and an unsolicited `labels` stanza is answered `unsupported`.
+- Process handling: argv arrays only, never a shell string; stderr is drained on a fiber into a bounded buffer so a chatty plugin cannot block; nonzero or signalled exits become `Age::Error` with the stderr tail. Only error paths guarantee termination (close stdin, kill, reap); a plugin that ignores EOF and never exits blocks in `Process#wait`, because Crystal offers no portable per-process timeout.
+- Plugin identity strings use the upper-case `AGE-PLUGIN-<NAME>-1...` HRP. `Bech32.encode` computes the checksum over the lower-case HRP and upper-cases the result, so passing an upper-case HRP is safe; computing a checksum over an upper-case HRP produces strings the Go decoders reject.
 
 ## Armor pitfalls
 
@@ -115,8 +148,11 @@ Adding a recipient type means adding a `Recipient`/`Identity` pair in `src/age/r
 
 ## Zeroization
 
-- `Age::Secure.zeroize` overwrites buffers that held secrets (file key, wrap keys, ECDH secrets, scrypt's B buffer, OAEP blocks). Crystal has no volatile store, so this is best effort against the optimizer; it still matters because the GC neither moves nor compacts these slices.
+- `Age::Secure.zeroize` overwrites buffers that held secrets (file key, wrap keys, ECDH secrets, scrypt's B buffer, OAEP blocks). It goes through the LLVM volatile `memset` intrinsic (`Intrinsics.memset(..., true)`), not a store loop, so the optimizer cannot delete the wipe; `.github/workflows/nightly.yml` greps the optimized IR for the volatile call to keep that true. Do not "simplify" it back to `ptr[i] = 0`: that is exactly the form dead-store elimination removes.
+- What the wipe cannot reach, and no amount of care here fixes: values the compiler kept in registers or spilled to the stack, `String` bodies and other runtime buffers, and anything the GC owns that was never wiped. See the comment in `src/age/secure.cr` for the full list.
 - Call it in an `ensure`, never only after the last use, or an exception path leaves the secret in place. Do not zeroize a slice that is still owned by a caller or by a struct field; wipe only locals the method created.
+- `Age::ConstantTime.eq` is the only timing-safe comparison. Every secret-derived comparison (header MAC, AEAD tag) already uses it; the remaining raw `==` calls compare lengths, stanza type strings, HRPs, and public key encodings, which are public or format-fixed. A new tag or MAC check must use `eq`; do not add a secret-derived `==`.
+- The scrypt work-factor cap (`DEFAULT_MAX_LOG_N = 22`) matches the Go CLI's default ceiling and is a policy number, not a format constant. Measured on this shard's release build: 2^18 is about 0.5 s and 256 MiB, 2^20 about 2.4 s and 1 GiB, so the cap is roughly 10 s and 4 GiB. Callers with a tighter memory budget pass a smaller `max_log_n`; do not raise the constant without measuring both time and memory.
 
 ## STREAM pitfalls
 
@@ -146,6 +182,10 @@ Adding a recipient type means adding a `Recipient`/`Identity` pair in `src/age/r
 - Constant-time comparison lives in `Age::ConstantTime.eq` and nowhere else. Use it for every tag and MAC comparison, never `==` on secret-derived bytes.
 - Poly1305 keeps a 5x26-bit limb accumulator in a streaming state (`update`/`final`), reads full 16-byte blocks straight out of the message with no per-block buffer, and folds the per-block `0x01` bit into limb 4. RFC 8439 AEAD framing (empty AAD, `ciphertext || pad16 || LE64(0) || LE64(ct_len)`) is fed to that state without copying the ciphertext.
 - SHA-256 is a streaming context with a fixed 64-byte block buffer and a fixed padding tail, with no `IO::Memory` in the hash path. HMAC pushes the ipad and the caller's slice through two contexts, so hashing a 1 MB message copies nothing. Any edit to either must be validated against the vector specs, not round trips.
+- SHA-512 mirrors SHA-256 (128-byte block, 80 rounds) and exists for one reason: an ed25519 private key's X25519 scalar is `clamp(SHA-512(seed)[0, 32])`.
+- SHA-3 and SHAKE share one Keccak sponge; the four contexts differ only in rate, domain-separation byte, and output length. The modules are spelled `SHA3256` and `SHA3512` because ameba's `Naming/TypeNames` rejects underscores, not because the names are preferred.
+- ML-KEM-768 and P-256 are limb arithmetic, never `BigInt`. P-256 uses the complete addition formulas with a double-and-add-always ladder and a fixed-exponent square-and-multiply inversion: simple and constant-time, not windowed. `spec/mlkem_spec.cr` pins the NIST KAT and `spec/p256_spec.cr` pins RFC 9180 A.5; both must stay green after any arithmetic change, because self-consistent round trips hide symmetric bugs.
+- HPKE accepts only empty AAD, because `Age::ChaCha20Poly1305` implements the RFC 8439 framing for empty associated data. `Context#seal/open` raise on non-empty AAD instead of computing a wrong tag; age only ever passes `""`, but that is why RFC 9180 A.5's encryption vectors (which use `aad = "Count-0"`) are not pinned.
 
 ## Specs (minitest, not stdlib Spec)
 
@@ -153,9 +193,9 @@ Adding a recipient type means adding a `Recipient`/`Identity` pair in `src/age/r
 - Files still end in `_spec.cr` and still use `describe` / `it`, so `crystal spec` discovers and runs them: the fork's `require "minitest/autorun"` registers its reporter at process exit and no `Spec.run` is needed. Do not add `require "spec"`, and do not move specs to `*_test.cr` under `test/` unless you also change the hook, CI, and README.
 - Matchers are minitest's: `assert_equal expected, actual`, `refute_equal`, `assert`, `refute`, `assert_raises(Age::Error) do ... end`, `flunk` (which is `NoReturn`, so `flunk ... unless x` narrows `x`). There is no `.should`, no `expect_raises`, and no `fail`.
 - `crystal spec` is the source of truth and needs no network and no Go toolchain. `spec/interop_spec.cr` has a live `age`-CLI group that calls `skip` when `Process.find_executable("age")` is nil, so CI stays green without the binary while a developer machine gets real writer-side coverage (commit 4b6dd95 removed an unconditional shell-out; the skip is what makes it safe to have again).
-- Primitive specs pin published vectors instead of round trips: RFC 7748 5.2 / 5.2-iterated / 6.1 for X25519, RFC 8439 for the AEAD, RFC 4231 for HMAC, RFC 5869 for HKDF, FIPS 180-4 for SHA-256, and BIP-173 case and length rules plus the Go-generated key strings for Bech32. Run the vector spec first when touching a primitive; it is the only thing that catches a symmetric bug.
+- Primitive specs pin published vectors instead of round trips: RFC 7748 5.2 / 5.2-iterated / 6.1 for X25519, RFC 8439 for the AEAD, RFC 4231 for HMAC, RFC 5869 for HKDF, FIPS 180-4 for SHA-256 and SHA-512, FIPS 202 for SHA-3 and SHAKE, the NIST `kat_MLKEM_768.rsp` file for ML-KEM-768, RFC 9180 A.5 for P-256 and the HPKE key schedule, and BIP-173 case and length rules plus the Go-generated key strings for Bech32. The PQ recipient specs also pin the age spec's example identity and the recipient it must derive. Run the vector spec first when touching a primitive; it is the only thing that catches a symmetric bug.
 - `spec/testdata/` holds eight files in five recorded sets. `go_test.*`, `crystal_test.*`, `multi_test.*` and `ssh_test.age` all decrypt to the same 42-byte plaintext (`PLAINTEXT` in `spec/interop_spec.cr`): `go_test.*` was written by Go `age` v1.2.1, `crystal_test.*` by this shard and verified with `age -d`, `multi_test.*` by the CLI for two X25519 recipients and decrypted with the second identity so the first stanza must be skipped, and `ssh_test.age` has an ssh-ed25519 stanza before the X25519 one. `passphrase_test.age` is an armored scrypt file written by `age -p` with passphrase `age-crystal-test` (constant `PASSPHRASE` in `spec/integration_spec.cr`, work factor 18, so it is behind `AGE_SLOW_TESTS`); regenerating it needs a pty because `age -p` prompts on the terminal. Key files are mode 600 and carry `# created:` / `# public key:` comment lines that the spec skips by filtering for the `AGE-SECRET-KEY-` prefix. Regenerating a key means re-encrypting its `.age` file too, and `crystal_test.*` must be re-verified with the CLI or it proves nothing.
-- Two checks are gated on `ENV["AGE_SLOW_TESTS"]` because they cost seconds in a debug build: the RFC 7748 1,000,000-iteration X25519 vector and the logN 18 passphrase fixture. They must pass with `AGE_SLOW_TESTS=1 crystal spec` before a release.
+- Two checks are gated on `ENV["AGE_SLOW_TESTS"]`: the RFC 7748 1,000,000-iteration X25519 vector and the logN 18 passphrase fixture. They cost seconds in a release build and tens of minutes in debug, so the nightly job runs them with `--release`; they must pass before a release.
 - `spec/fuzz_spec.cr` uses a fixed seed so a failure is reproducible; `AGE_FUZZ_ITERATIONS` raises the corpus size. It asserts that only `Age::Error` escapes, which is the contract every new parser branch has to keep.
 - `spec/ssh_spec.cr` and the ssh cases in `spec/integration_spec.cr` shell out to `ssh-keygen` to make a throwaway key and then to `age -d` to prove the stanza really interops; both skip when the binaries are absent.
 - `flunk` and the other assertions only exist inside a test block. File-scope helpers use `|| raise` instead (see `read_identity` in `spec/interop_spec.cr`) and must stay clean under `--warnings all --error-on-warnings`.
@@ -167,5 +207,6 @@ Adding a recipient type means adding a `Recipient`/`Identity` pair in `src/age/r
 - Docs are plain Markdown with no em dashes (commit 3aca25f stripped them deliberately). Use commas, periods, or parentheses instead.
 - `CLAUDE.md` is gitignored and exists only as a pointer containing `@AGENTS.md`. This file is the canonical instruction set; record new knowledge here.
 - Version lives in `shard.yml`; releases are cut by pushing a `v*` tag (`.github/workflows/release.yml` runs the specs, then creates a GitHub release). CI (`.github/workflows/ci.yml`) runs lint + spec on `main`/`master` against Crystal `latest` and `nightly`. Keep the `shard.yml` version in sync with the tag.
+- `.github/workflows/nightly.yml` holds what is too slow or too machine-dependent for per-push CI: `AGE_SLOW_TESTS=1 crystal spec --release`, a 20,000-input fuzz run (debug on purpose, so bounds and overflow checks are live), the volatile-memset IR check for `Secure.zeroize`, and (only when the repository variable `AGE_BENCH_MAX_US` is set) the bench budget gate. Run the same four locally before a release.
 - The README is the entire user-facing surface, documenting `keygen`, `keypair_from_secret`, `encrypt`, `decrypt`, `decrypt_string` (buffered and `IO` forms), `SecretKey#public_key`, and the three key types. Update it when the public API changes.
 - Downstream consumer: `dirless-cli` generates keypairs during node enrollment and stores the secret key at `/etc/dirless/age.key`, so the public API and the `Age::Error` contract are depended on externally.

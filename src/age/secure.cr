@@ -1,18 +1,33 @@
 module Age
-  # Best-effort wiping of buffers that held secrets.
+  # Wiping of buffers that held secrets.
   #
-  # Crystal has no volatile store, so an optimizer that can prove a buffer dead
-  # is free to drop the writes below; this is a hardening measure, not a
-  # guarantee. It is still worth doing because the GC neither moves nor compacts
-  # these slices, so without the wipe the bytes sit in a freed heap block until
-  # something else happens to reuse it.
+  # The wipe goes through the LLVM volatile `memset` intrinsic rather than an
+  # ordinary store loop, so the optimizer cannot treat the writes as dead and
+  # drop them. That closes the hole this module used to document: a plain
+  # "loop and store zero" is removable whenever the compiler can prove the
+  # buffer is never read again, which is exactly the case for a secret at the
+  # end of its lifetime.
+  #
+  # What is still out of scope, and cannot be fixed from Crystal:
+  #
+  # - Copies the compiler already made in registers or on the stack (a value
+  #   passed by value, a spill, an SSA temporary) are not addressed by a wipe.
+  # - The runtime's own buffers are untouched: `String` bodies, `IO::Memory`,
+  #   and anything the GC owns survive until reuse. Passphrase handling keeps
+  #   the bytes in one slice for this reason, but `String` construction itself
+  #   is out of reach.
+  # - The GC neither moves nor compacts, so a wiped heap block stays wiped, but
+  #   a block that was never wiped is readable until reused.
+  #
+  # None of that makes the wipe pointless: it removes the plaintext-of-secret
+  # window from every buffer this shard owns, which is the part that is under
+  # this code's control.
   module Secure
-    # Overwrites every byte with 0.
+    # Overwrites every byte with 0 using a volatile write.
     def self.zeroize(bytes : Bytes) : Nil
-      # Crystal has no volatile store, so dead-store elimination can still remove
-      # this loop: it is the clearest form the language allows, not a barrier.
-      ptr = bytes.to_unsafe
-      bytes.size.times { |i| ptr[i] = 0_u8 }
+      return if bytes.empty?
+
+      Intrinsics.memset(bytes.to_unsafe.as(Void*), 0_u8, bytes.size.to_u64, true)
       nil
     end
 
@@ -23,9 +38,12 @@ module Age
     end
 
     # Overwrites a slice of any element type with its zero value, for buffers
-    # that are not byte slices.
+    # that are not byte slices. Every Crystal primitive's zero value is
+    # all-zero bytes, which is what the volatile memset writes.
     def self.zeroize(slice : Slice(T)) : Nil forall T
-      slice.fill(T.zero)
+      return if slice.empty?
+
+      Intrinsics.memset(slice.to_unsafe.as(Void*), 0_u8, (slice.size * sizeof(T)).to_u64, true)
       nil
     end
   end

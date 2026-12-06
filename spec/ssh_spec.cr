@@ -1,6 +1,36 @@
 require "./support/minitest_helper"
 require "../src/age/ssh"
+require "base64"
 require "file_utils"
+
+# Throwaway OpenSSH ed25519 keys, generated once with
+# `ssh-keygen -t ed25519 -N "" -C <comment>`. They are embedded so the private
+# key parser, the seed to X25519 scalar derivation and the round trips need no
+# binary on the machine, and they protect nothing. The second key only exists to
+# prove that a header for one key is not unwrapped by another.
+ED25519_PRIVATE_KEY = <<-PEM
+  -----BEGIN OPENSSH PRIVATE KEY-----
+  b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+  QyNTUxOQAAACBk7jtVlmaBIaUEDS2Me1B54EHOjkZmJR5aMQHRfhes0wAAAKDPv+ocz7/q
+  HAAAAAtzc2gtZWQyNTUxOQAAACBk7jtVlmaBIaUEDS2Me1B54EHOjkZmJR5aMQHRfhes0w
+  AAAEAbfO0+t1+3QwKfxTZv/doqwX2SrhmjEn50/NPCzp0yrWTuO1WWZoEhpQQNLYx7UHng
+  Qc6ORmYlHloxAdF+F6zTAAAAF2FnZS1jcnlzdGFsLXNoYTUxMi10ZXN0AQIDBAUG
+  -----END OPENSSH PRIVATE KEY-----
+  PEM
+
+OTHER_ED25519_PRIVATE_KEY = <<-PEM
+  -----BEGIN OPENSSH PRIVATE KEY-----
+  b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+  QyNTUxOQAAACCNp80AViLsXLz0NS/1JNMdNd63/BNWIMV4r8pMgUlk+gAAAJhGtg2mRrYN
+  pgAAAAtzc2gtZWQyNTUxOQAAACCNp80AViLsXLz0NS/1JNMdNd63/BNWIMV4r8pMgUlk+g
+  AAAEBCh3IDG+w0WI8erIVSPbXmZON1MS3zWcGSv+ksR5T5hY2nzQBWIuxcvPQ1L/Uk0x01
+  3rf8E1YgxXivykyBSWT6AAAAFWFnZS1jcnlzdGFsLXdyb25nLWtleQ==
+  -----END OPENSSH PRIVATE KEY-----
+  PEM
+
+SSH_CONTAINER_MAGIC = "openssh-key-v1\0"
+SSH_BEGIN_MARKER    = "-----BEGIN OPENSSH PRIVATE KEY-----"
+SSH_END_MARKER      = "-----END OPENSSH PRIVATE KEY-----"
 
 private def run_age_cli(args : Array(String), input : Bytes) : {Bool, Bytes}
   cli = Process.find_executable("age") || raise "age CLI not installed"
@@ -17,6 +47,113 @@ private def ssh_wire(type : String, key : Bytes) : Bytes
   io.write_bytes(key.size.to_u32, IO::ByteFormat::BigEndian)
   io.write(key)
   io.to_slice
+end
+
+private def put_ssh_string(io : IO, value : Bytes) : Nil
+  io.write_bytes(value.size.to_u32, IO::ByteFormat::BigEndian)
+  io.write(value)
+end
+
+# Decodes the armored body of an OpenSSH private key so a test can rebuild the
+# container with one field changed.
+private def openssh_blob(pem : String) : Bytes
+  tail = pem.split(SSH_BEGIN_MARKER)[1]? || raise "missing private key BEGIN marker"
+  body = tail.split(SSH_END_MARKER)[0]? || raise "missing private key END marker"
+  Age::Format.b64_decode(body.gsub(Regex.new("\\s"), ""))
+end
+
+# Everything before the key count, plus the public and private key blobs.
+private def openssh_parts(pem : String) : {Bytes, Bytes, Bytes}
+  blob = openssh_blob(pem)
+  _, rest = Age::SSH.read_string(blob, SSH_CONTAINER_MAGIC.size)
+  _, rest = Age::SSH.read_string(rest, 0)
+  _, rest = Age::SSH.read_bytes(rest, 0)
+  raise "truncated container" if rest.size < 4
+
+  prefix = blob[0, blob.size - rest.size]
+  public_blob, rest = Age::SSH.read_bytes(rest[4, rest.size - 4], 0)
+  private_blob, _ = Age::SSH.read_bytes(rest, 0)
+  {prefix, public_blob, private_blob}
+end
+
+private def rebuild_container(
+  pem : String,
+  public_blob : Bytes? = nil,
+  private_blob : Bytes? = nil,
+  count : UInt32 = 1_u32,
+) : Bytes
+  prefix, embedded_public, embedded_private = openssh_parts(pem)
+  io = IO::Memory.new
+  io.write(prefix)
+  io.write_bytes(count, IO::ByteFormat::BigEndian)
+  put_ssh_string(io, public_blob || embedded_public)
+  put_ssh_string(io, private_blob || embedded_private)
+  io.to_slice
+end
+
+# Armors a container the way ssh-keygen does, wrapped at 70 columns.
+private def armor_container(blob : Bytes) : String
+  encoded = Base64.strict_encode(blob)
+  body = String.build do |io|
+    pos = 0
+    while pos < encoded.size
+      io.puts encoded[pos, Math.min(70, encoded.size - pos)]
+      pos += 70
+    end
+  end
+  "#{SSH_BEGIN_MARKER}\n#{body}#{SSH_END_MARKER}\n"
+end
+
+# The smallest container that reaches the cipher and KDF check, with the names
+# ssh-keygen writes for a passphrase-protected key. The private blob is never
+# reached, so its content does not matter.
+private def bcrypt_container : Bytes
+  io = IO::Memory.new
+  io.write(SSH_CONTAINER_MAGIC.to_slice)
+  put_ssh_string(io, "aes256-ctr".to_slice)
+  put_ssh_string(io, "bcrypt".to_slice)
+  put_ssh_string(io, Bytes.new(32, 7_u8))
+  io.write_bytes(1_u32, IO::ByteFormat::BigEndian)
+  put_ssh_string(io, Bytes.empty)
+  put_ssh_string(io, Bytes.new(160, 5_u8))
+  io.to_slice
+end
+
+# The authorized_keys line for an embedded private key.
+private def ssh_public_key(pem : String) : String
+  wire = Age::SSH.parse_private_key(pem).public_wire
+  "#{Age::SSH.wire_type(wire)} #{Age::Format.b64_encode(wire)}"
+end
+
+# Encrypts *plaintext* with the age CLI to the public key next to
+# *private_key_path*, so the test decrypts a file this shard did not write.
+private def age_encrypt_to(private_key_path : String, plaintext : String) : Bytes
+  out_path = "#{private_key_path}.age"
+  status = Process.run("age",
+    args: ["-r", File.read("#{private_key_path}.pub").strip, "-o", out_path],
+    input: IO::Memory.new(plaintext), output: Process::Redirect::Close, error: Process::Redirect::Close)
+  raise "age CLI failed to encrypt" unless status.success?
+
+  File.read(out_path).to_slice
+end
+
+# Generates a throwaway key in a fresh directory and yields the private key path.
+private def with_ssh_keygen(type : String, bits : Int32?, passphrase : String, &)
+  dir = File.join(Dir.tempdir, "age-ssh-#{Random::Secure.hex(8)}")
+  Dir.mkdir(dir)
+  path = File.join(dir, "id_#{type}")
+  args = ["-t", type]
+  args += ["-b", bits.to_s] if bits
+  args += ["-N", passphrase, "-C", "age-test", "-f", path]
+  status = Process.run("ssh-keygen", args: args,
+    output: Process::Redirect::Close, error: Process::Redirect::Close)
+  raise "ssh-keygen failed" unless status.success?
+
+  begin
+    yield path
+  ensure
+    FileUtils.rm_rf(dir)
+  end
 end
 
 describe Age::SSH do
@@ -49,6 +186,307 @@ describe Age::SSH do
     it "rejects a non-ed25519 key length" do
       wire = ssh_wire("ssh-ed25519", Random::Secure.random_bytes(16))
       assert_raises(Age::Error) { Age::SSH.parse_public_key(Age::Format.b64_encode(wire)) }
+    end
+  end
+
+  describe ".parse_private_key" do
+    it "reads the type, public key and seed of an ed25519 key" do
+      parsed = Age::SSH.parse_private_key(ED25519_PRIVATE_KEY)
+      assert_equal "ssh-ed25519", parsed.type
+      assert_equal "ssh-ed25519", Age::SSH.wire_type(parsed.public_wire)
+      assert_equal 32, parsed.seed.size
+
+      _, rest = Age::SSH.read_string(parsed.public_wire, 0)
+      public_key, _ = Age::SSH.read_bytes(rest, 0)
+      assert_equal 32, public_key.size
+    end
+
+    it "accepts a PEM body wrapped at any column" do
+      # The armor rules only fix the markers, so the base64 body may break
+      # anywhere, including every fifth character.
+      encoded = Base64.strict_encode(openssh_blob(ED25519_PRIVATE_KEY))
+      wrapped = String.build do |io|
+        pos = 0
+        while pos < encoded.size
+          io.puts encoded[pos, Math.min(5, encoded.size - pos)]
+          pos += 5
+        end
+      end
+
+      pem = "#{SSH_BEGIN_MARKER}\n#{wrapped}#{SSH_END_MARKER}\n"
+      assert_equal "ssh-ed25519", Age::SSH.parse_private_key(pem).type
+    end
+
+    it "accepts a PEM with no newlines at all" do
+      one_line = ED25519_PRIVATE_KEY.gsub("\n", "")
+      assert_equal "ssh-ed25519", Age::SSH.parse_private_key(one_line).type
+    end
+
+    it "rejects text that is not armored" do
+      assert_raises(Age::Error) { Age::SSH.parse_private_key("not a private key") }
+    end
+
+    it "rejects a missing BEGIN or END marker" do
+      blob = openssh_blob(ED25519_PRIVATE_KEY)
+      assert_raises(Age::Error) { Age::SSH.parse_private_key(armor_container(blob).sub(SSH_BEGIN_MARKER, "")) }
+      assert_raises(Age::Error) { Age::SSH.parse_private_key(armor_container(blob).sub(SSH_END_MARKER, "")) }
+    end
+
+    it "rejects a corrupt base64 body" do
+      corrupt = ED25519_PRIVATE_KEY.sub("b3BlbnNzaC1rZXktdjE", "b3BlbnNzaC1rZXktdjE!")
+      assert_raises(Age::Error) { Age::SSH.parse_private_key(corrupt) }
+    end
+
+    it "rejects a truncated container" do
+      blob = openssh_blob(ED25519_PRIVATE_KEY)
+      assert_raises(Age::Error) { Age::SSH.parse_private_key(armor_container(blob[0, blob.size - 20])) }
+      assert_raises(Age::Error) { Age::SSH.parse_private_key(armor_container(blob[0, 50])) }
+    end
+
+    it "rejects a container with a broken magic string" do
+      blob = openssh_blob(ED25519_PRIVATE_KEY).dup
+      blob[0] = 0_u8
+      error = assert_raises(Age::Error) { Age::SSH.parse_private_key(armor_container(blob)) }
+      assert_match(/magic/, error.message.to_s)
+    end
+
+    it "rejects a container that does not hold exactly one key" do
+      pem = armor_container(rebuild_container(ED25519_PRIVATE_KEY, count: 2_u32))
+      error = assert_raises(Age::Error) { Age::SSH.parse_private_key(pem) }
+      assert_match(/exactly one key/, error.message.to_s)
+    end
+
+    it "rejects mismatched check bytes" do
+      _, _, private_blob = openssh_parts(ED25519_PRIVATE_KEY)
+      corrupt = private_blob.dup
+      corrupt[0] = (corrupt[0] ^ 0xFF_u8).to_u8!
+      pem = armor_container(rebuild_container(ED25519_PRIVATE_KEY, private_blob: corrupt))
+      error = assert_raises(Age::Error) { Age::SSH.parse_private_key(pem) }
+      assert_match(/check bytes/, error.message.to_s)
+    end
+
+    it "rejects a private key whose type disagrees with its public key" do
+      pem = armor_container(rebuild_container(
+        ED25519_PRIVATE_KEY, public_blob: ssh_wire("ssh-dss", Bytes.new(32))))
+      error = assert_raises(Age::Error) { Age::SSH.parse_private_key(pem) }
+      assert_match(/does not match/, error.message.to_s)
+    end
+
+    it "rejects an unsupported key type" do
+      io = IO::Memory.new
+      io.write_bytes(1_u32, IO::ByteFormat::BigEndian)
+      io.write_bytes(1_u32, IO::ByteFormat::BigEndian)
+      put_ssh_string(io, "ssh-dss".to_slice)
+      put_ssh_string(io, Bytes.new(32, 1_u8))
+
+      pem = armor_container(rebuild_container(
+        ED25519_PRIVATE_KEY,
+        public_blob: ssh_wire("ssh-dss", Bytes.new(32)),
+        private_blob: io.to_slice))
+      error = assert_raises(Age::Error) { Age::SSH.parse_private_key(pem) }
+      assert_match(/Unsupported SSH private key type/, error.message.to_s)
+    end
+
+    it "rejects a passphrase-protected container" do
+      error = assert_raises(Age::Error) do
+        Age::SSH::Identity.new(armor_container(bcrypt_container))
+      end
+      assert_match(/passphrase/i, error.message.to_s)
+    end
+  end
+
+  describe "SSH::Identity" do
+    it "derives its X25519 key from SHA-512 of the seed, clamped like the ladder" do
+      # The wrap side computes the recipient key with montgomery_from_ed25519;
+      # the identity has to arrive at the same X25519 key from the seed, which
+      # only holds if the seed hash and the clamp are both right.
+      parsed = Age::SSH.parse_private_key(ED25519_PRIVATE_KEY)
+      scalar = Age::SHA512.digest(parsed.seed)[0, 32]
+      scalar[0] &= 248_u8
+      scalar[31] &= 127_u8
+      scalar[31] |= 64_u8
+
+      converted = Age::SSH.ed25519_to_x25519(parsed.public_wire)
+      assert_equal Age::X25519.public_from_private(scalar).hexstring, converted.hexstring
+    end
+
+    it "decrypts a file encrypted to its ssh-ed25519 recipient" do
+      identity = Age::SSH::Identity.new(ED25519_PRIVATE_KEY)
+      recipient = Age::SSH::Recipient.new(ssh_public_key(ED25519_PRIVATE_KEY))
+      plaintext = "ssh identity round trip: 0123456789\n"
+
+      ciphertext = Age.encrypt(plaintext, [recipient])
+      assert_equal plaintext, Age.decrypt_string(ciphertext, identity)
+    end
+
+    it "decrypts its stanza in a header shared with an X25519 recipient" do
+      ssh_identity = Age::SSH::Identity.new(ED25519_PRIVATE_KEY)
+      keypair = Age.keygen
+      plaintext = "mixed recipients\n"
+
+      ciphertext = Age.encrypt(plaintext, [
+        Age::SSH::Recipient.new(ssh_public_key(ED25519_PRIVATE_KEY)),
+        Age::X25519Recipient.new(keypair.public_key),
+      ])
+
+      assert_equal plaintext, Age.decrypt_string(ciphertext, ssh_identity)
+      assert_equal plaintext, Age.decrypt_string(ciphertext, keypair)
+    end
+
+    it "skips an ssh-ed25519 stanza for another key and matches its own" do
+      ours = Age::SSH::Recipient.new(ssh_public_key(ED25519_PRIVATE_KEY))
+      other = Age::SSH::Recipient.new(ssh_public_key(OTHER_ED25519_PRIVATE_KEY))
+      plaintext = "second stanza\n"
+
+      ciphertext = Age.encrypt(plaintext, [other, ours])
+      identity = Age::SSH::Identity.new(ED25519_PRIVATE_KEY)
+      assert_equal plaintext, Age.decrypt_string(ciphertext, identity)
+    end
+
+    it "finds its stanza after an X25519 stanza in the header" do
+      keypair = Age.keygen
+      plaintext = "after an X25519 stanza\n"
+
+      ciphertext = Age.encrypt(plaintext, [
+        Age::X25519Recipient.new(keypair.public_key),
+        Age::SSH::Recipient.new(ssh_public_key(ED25519_PRIVATE_KEY)),
+      ])
+
+      identity = Age::SSH::Identity.new(ED25519_PRIVATE_KEY)
+      assert_equal plaintext, Age.decrypt_string(ciphertext, identity)
+    end
+
+    it "returns nil for a header addressed to another ssh-ed25519 key" do
+      ciphertext = Age.encrypt("not for you", [
+        Age::SSH::Recipient.new(ssh_public_key(ED25519_PRIVATE_KEY)),
+      ])
+      header, _ = Age::Format.split(ciphertext)
+      stanzas, _, _ = Age::Format.parse_header(header)
+
+      other = Age::SSH::Identity.new(OTHER_ED25519_PRIVATE_KEY)
+      assert_nil other.unwrap(stanzas)
+    end
+
+    it "reports no match through Age.decrypt for another key" do
+      ciphertext = Age.encrypt("not for you", [
+        Age::SSH::Recipient.new(ssh_public_key(ED25519_PRIVATE_KEY)),
+      ])
+
+      error = assert_raises(Age::Error) do
+        Age.decrypt(ciphertext, Age::SSH::Identity.new(OTHER_ED25519_PRIVATE_KEY))
+      end
+      assert_match(/No matching SSH recipient/, error.message.to_s)
+    end
+
+    it "treats a corrupted body whose tag matches as not ours" do
+      identity = Age::SSH::Identity.new(ED25519_PRIVATE_KEY)
+      recipient = Age::SSH::Recipient.new(ssh_public_key(ED25519_PRIVATE_KEY))
+      stanza = recipient.wrap(Random::Secure.random_bytes(Age::FILE_KEY_SIZE))
+
+      body = stanza.body.dup
+      body[0] = (body[0] ^ 1_u8).to_u8!
+      corrupted = Age::Format::Stanza.new(stanza.type, stanza.args, body)
+
+      assert_nil identity.unwrap([corrupted])
+    end
+
+    it "ignores a stanza of another ssh type" do
+      identity = Age::SSH::Identity.new(ED25519_PRIVATE_KEY)
+      stanza = Age::Format::Stanza.new("ssh-rsa", ["AAAA"], Bytes.new(96))
+      assert_nil identity.unwrap([stanza])
+    end
+
+    it "raises for an ssh-ed25519 stanza with the wrong argument count" do
+      identity = Age::SSH::Identity.new(ED25519_PRIVATE_KEY)
+      stanza = Age::Format::Stanza.new("ssh-ed25519", ["AAAA"], Bytes.new(32))
+      assert_raises(Age::Error) { identity.unwrap([stanza]) }
+    end
+
+    it "raises for an ephemeral key of the wrong length" do
+      identity = Age::SSH::Identity.new(ED25519_PRIVATE_KEY)
+      tag = Age::Format.b64_encode(Random::Secure.random_bytes(4))
+      ephemeral = Age::Format.b64_encode(Bytes.new(31, 1_u8))
+      stanza = Age::Format::Stanza.new("ssh-ed25519", [tag, ephemeral], Bytes.new(32))
+      assert_raises(Age::Error) { identity.unwrap([stanza]) }
+    end
+
+    it "raises for a tag that is not base64 or not four bytes" do
+      identity = Age::SSH::Identity.new(ED25519_PRIVATE_KEY)
+      ephemeral = Age::Format.b64_encode(Bytes.new(32, 1_u8))
+
+      short = Age::Format::Stanza.new("ssh-ed25519",
+        [Age::Format.b64_encode(Bytes.new(3, 1_u8)), ephemeral], Bytes.new(32))
+      assert_raises(Age::Error) { identity.unwrap([short]) }
+
+      invalid = Age::Format::Stanza.new("ssh-ed25519", ["!!!!", ephemeral], Bytes.new(32))
+      assert_raises(Age::Error) { identity.unwrap([invalid]) }
+    end
+
+    it "raises for a body of the wrong length when the tag matches" do
+      identity = Age::SSH::Identity.new(ED25519_PRIVATE_KEY)
+      wire = Age::SSH.parse_private_key(ED25519_PRIVATE_KEY).public_wire
+      ephemeral = Age::Format.b64_encode(Bytes.new(32, 1_u8))
+
+      stanza = Age::Format::Stanza.new("ssh-ed25519",
+        [Age::SSH.tag(wire), ephemeral], Bytes.new(10))
+      assert_raises(Age::Error) { identity.unwrap([stanza]) }
+    end
+  end
+
+  describe "age CLI interop" do
+    it "decrypts an age CLI file addressed to an ssh-ed25519 key" do
+      skip "age CLI or ssh-keygen not installed" unless Process.find_executable("age") && Process.find_executable("ssh-keygen")
+
+      with_ssh_keygen("ed25519", nil, "") do |path|
+        plaintext = "age CLI ssh-ed25519 to SSH::Identity\n"
+        ciphertext = age_encrypt_to(path, plaintext)
+
+        identity = Age::SSH::Identity.new(File.read(path))
+        assert_equal plaintext, Age.decrypt_string(ciphertext, identity)
+      end
+    end
+
+    it "decrypts an age CLI file addressed to an ssh-rsa key" do
+      skip "age CLI or ssh-keygen not installed" unless Process.find_executable("age") && Process.find_executable("ssh-keygen")
+
+      with_ssh_keygen("rsa", 2048, "") do |path|
+        plaintext = "age CLI ssh-rsa to SSH::Identity\n"
+        ciphertext = age_encrypt_to(path, plaintext)
+
+        identity = Age::SSH::Identity.new(File.read(path))
+        assert_equal plaintext, Age.decrypt_string(ciphertext, identity)
+      end
+    end
+
+    it "round-trips an ssh-rsa header through SSH::Identity" do
+      skip "ssh-keygen not installed" unless Process.find_executable("ssh-keygen")
+
+      with_ssh_keygen("rsa", 2048, "") do |path|
+        recipient = Age::SSH::Recipient.new(File.read("#{path}.pub"))
+        identity = Age::SSH::Identity.new(File.read(path))
+        plaintext = "ssh-rsa round trip\n"
+
+        ciphertext = Age.encrypt(plaintext, [recipient])
+        assert_equal plaintext, Age.decrypt_string(ciphertext, identity)
+      end
+    end
+
+    it "raises for a passphrase-protected key" do
+      skip "ssh-keygen not installed" unless Process.find_executable("ssh-keygen")
+
+      with_ssh_keygen("ed25519", nil, "correct horse") do |path|
+        error = assert_raises(Age::Error) { Age::SSH::Identity.new(File.read(path)) }
+        assert_match(/passphrase/i, error.message.to_s)
+      end
+    end
+
+    it "rejects an RSA key below the supported size" do
+      skip "ssh-keygen not installed" unless Process.find_executable("ssh-keygen")
+
+      with_ssh_keygen("rsa", 1024, "") do |path|
+        error = assert_raises(Age::Error) { Age::SSH::Identity.new(File.read(path)) }
+        assert_match(/too small/, error.message.to_s)
+      end
     end
   end
 

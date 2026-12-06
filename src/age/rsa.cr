@@ -1,15 +1,17 @@
-# Pure Crystal RSAES-OAEP encryption with SHA-256 (RFC 8017).
+# Pure Crystal RSAES-OAEP with SHA-256 (RFC 8017).
 #
-# Only the public operation is needed: an age ssh-rsa recipient wraps the file
-# key with the SSH public key. Arithmetic is 32-bit limbs with 64-bit products
-# and Montgomery multiplication, so nothing here divides except by powers of two
-# and no bignum library is involved.
+# Both directions are here: an age ssh-rsa recipient wraps the file key with the
+# SSH public key, and an ssh-rsa identity unwraps it with the private exponent.
+# Arithmetic is 32-bit limbs with 64-bit products and Montgomery
+# multiplication, so nothing here divides except by powers of two and no bignum
+# library is involved.
 #
 # The modulus and exponent arrive as SSH mpint byte strings, that is as big
 # endian unsigned integers that may carry one redundant leading zero byte. The
 # value is what matters, so the padding is dropped and the ciphertext is
 # exactly the minimal modulus length, which is the size the age stanza needs.
 
+require "./constant_time"
 require "./secure"
 require "./sha256"
 
@@ -90,6 +92,102 @@ module Age
       bytes = trim(value)
       return 0 if bytes.empty?
       (bytes.size - 1) * 8 + (8 - bytes[0].leading_zeros_count)
+    end
+
+    # RSAES-OAEP decryption, RFC 8017 section 7.1.2, with SHA-256.
+    #
+    # *modulus* and *private_exponent* are the SSH mpint values as big-endian
+    # bytes, *ciphertext* is the k-byte stanza body, and *label* is the OAEP
+    # label, which has to be the same string the encryptor used. Returns the
+    # message, or raises `Age::Error` when the block does not decode: the OAEP
+    # and RSAES checks are the only integrity check an ssh-rsa stanza has.
+    def self.oaep_decrypt(
+      modulus : Bytes,
+      private_exponent : Bytes,
+      ciphertext : Bytes,
+      label : String,
+    ) : Bytes
+      n_bytes = trim(modulus)
+      d_bytes = trim(private_exponent)
+      raise Error.new("RSA modulus is zero") if n_bytes.empty?
+      raise Error.new("RSA private exponent is zero") if d_bytes.empty?
+      # Same range checks as the encrypting side: a modulus with an empty top
+      # limb is not a modulus, and the limb arithmetic needs gcd(n, 2^32) = 1.
+      raise Error.new("RSA modulus has a zero top limb") if modulus.size - n_bytes.size >= 4
+
+      bits = bit_length(n_bytes)
+      raise Error.new("RSA modulus is too small") if bits < MIN_BITS
+      raise Error.new("RSA modulus is too large") if bits > MAX_BITS
+
+      k = n_bytes.size
+      raise Error.new("RSA ciphertext length must be #{k} bytes") unless ciphertext.size == k
+
+      len = (k + 3) // 4
+      n = to_limbs(n_bytes, len)
+      c = to_limbs(ciphertext, len)
+      begin
+        raise Error.new("RSA modulus must be odd") unless n[0].odd?
+        # RSAEP is defined for 0 <= c < n, and a ciphertext at or above the
+        # modulus can only come from a corrupted or hostile stanza.
+        raise Error.new("RSA ciphertext is out of range") if compare_limbs(c, n) >= 0
+
+        m = mod_pow(c, d_bytes, n)
+        begin
+          em = to_bytes(m, k)
+        ensure
+          wipe(m)
+        end
+      ensure
+        wipe(n)
+        wipe(c)
+      end
+
+      # EM is the OAEP block and holds the message, so it is read and then
+      # wiped; `oaep_decode` hands back a copy of just the message bytes.
+      begin
+        oaep_decode(k, em, label)
+      ensure
+        Secure.zeroize(em)
+      end
+    end
+
+    # RFC 8017 section 7.1.2 step 3: EM = 0x00 || maskedSeed || maskedDB. Both
+    # halves are unmasked with MGF1, the label hash is checked, and the message
+    # is everything after the 0x01 separator. Each failure has its own message
+    # rather than the single "decryption error" of the RFC, because this is a
+    # library and the caller benefits from knowing which check rejected the
+    # stanza.
+    private def self.oaep_decode(k : Int32, em : Bytes, label : String) : Bytes
+      # k < 2 * hLen + 2 leaves no room for the label hash, separator and seed,
+      # which cannot happen for a modulus the size checks above accepted.
+      raise Error.new("RSA OAEP modulus is too small for SHA-256") if k < 2 * HASH_LEN + 2
+      raise Error.new("RSA OAEP leading byte is not zero") unless em[0] == 0_u8
+
+      masked_seed = em[1, HASH_LEN]
+      masked_db = em[1 + HASH_LEN, k - 1 - HASH_LEN]
+
+      seed_mask = mgf1(masked_db, HASH_LEN)
+      seed = xor(masked_seed, seed_mask)
+      db_mask = mgf1(seed, masked_db.size)
+      db = xor(masked_db, db_mask)
+
+      begin
+        unless ConstantTime.eq(db[0, HASH_LEN], SHA256.digest(label.to_slice))
+          raise Error.new("RSA OAEP label hash mismatch")
+        end
+
+        # DB = lHash || PS || 0x01 || M, where PS is zero or more 0x00 bytes.
+        index = HASH_LEN
+        while index < db.size && db[index] == 0
+          index += 1
+        end
+        raise Error.new("RSA OAEP separator not found") if index >= db.size || db[index] != 1_u8
+
+        # A copy, because `db` is wiped below and the caller keeps the message.
+        db[index + 1, db.size - index - 1].dup
+      ensure
+        Secure.zeroize(seed_mask, seed, db_mask, db)
+      end
     end
 
     # RFC 8017 section 7.1.1 step 2: EM = 0x00 || maskedSeed || maskedDB, with

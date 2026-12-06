@@ -21,18 +21,35 @@ module Age
       table
     end
 
+    # Encodes data under hrp.
+    #
+    # BIP-173 defines the checksum over the lower-case HRP, so a caller that
+    # passes `AGE-PLUGIN-X-` must still get a string the reference decoders
+    # accept. The checksum is therefore always computed over the lower-case
+    # form, and the whole result is upper-cased when the HRP was upper-case:
+    # Bech32 has no mixed case. A caller that wants the age CLI's
+    # `AGE-SECRET-KEY-1...` shape can pass the HRP in either case.
     def self.encode(hrp : String, data : Bytes) : String
+      flags = hrp.empty? ? 0 : case_flags(hrp)
+      raise Age::Error.new("Invalid bech32 HRP: mixed case") if flags == CASE_MIXED
+
+      lower_hrp = flags == CASE_UPPER ? hrp.downcase : hrp
       five_bit = convertbits(data, 8, 5, pad: true)
-      checksum = create_checksum(hrp, five_bit)
-      String.build(hrp.bytesize + 1 + five_bit.size + 6) do |io|
-        io << hrp << '1'
+      checksum = create_checksum(lower_hrp, five_bit)
+      encoded = String.build(lower_hrp.bytesize + 1 + five_bit.size + 6) do |io|
+        io << lower_hrp << '1'
         five_bit.each { |i| io << CHARSET[i] }
         checksum.each { |i| io << CHARSET[i] }
       end
+      flags == CASE_UPPER ? encoded.upcase : encoded
     end
 
-    def self.decode(bech : String) : {String, Bytes}
-      lower = normalise(bech)
+    # Decodes a bech32 string. `max_length` defaults to the BIP-173 cap of 90
+    # characters, which is right for segwit-style strings; the age spec removes
+    # that limit for key encodings (a mlkem768x25519 recipient is over 1900
+    # characters), so those callers pass nil.
+    def self.decode(bech : String, max_length : Int32? = MAX_LENGTH) : {String, Bytes}
+      lower = normalise(bech, max_length)
       pos = lower.rindex('1')
       raise Age::Error.new("Invalid bech32 string: no separator") unless pos
       raise Age::Error.new("Invalid bech32 string: HRP too short") if pos < 1
@@ -54,9 +71,11 @@ module Age
 
     # Validates the character range and case of a bech32 string and returns the
     # lower-case form. BIP-173 rejects mixed case; all upper or all lower is fine.
-    private def self.normalise(bech : String) : String
+    private def self.normalise(bech : String, max_length : Int32?) : String
       raise Age::Error.new("Invalid bech32 string: empty") if bech.empty?
-      raise Age::Error.new("Invalid bech32 string: too long") if bech.size > MAX_LENGTH
+      if limit = max_length
+        raise Age::Error.new("Invalid bech32 string: too long") if bech.size > limit
+      end
       flags = case_flags(bech)
       raise Age::Error.new("Invalid bech32 string: mixed case") if flags == CASE_MIXED
       flags == CASE_UPPER ? bech.downcase : bech

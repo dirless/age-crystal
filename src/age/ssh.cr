@@ -1,20 +1,26 @@
 require "./format"
 require "./hkdf"
 require "./sha256"
+require "./sha512"
 require "./x25519"
 require "./chacha20poly1305"
 require "./rsa"
 require "./recipients"
 require "./secure"
+require "./constant_time"
 
 module Age
-  # SSH recipients, as described by the age specification.
+  # SSH recipients and identities, as described by the age specification.
   #
-  # Only the encryption side is implemented. An ssh-ed25519 recipient is
-  # converted to its X25519 equivalent because both keys live on the same
-  # curve, so the age wrap is an ordinary X25519 exchange. Decryption needs
-  # the OpenSSH private key format and SHA-512 (ed25519 seeds are hashed with
-  # it), neither of which is implemented here yet.
+  # An ssh-ed25519 recipient is converted to its X25519 equivalent because both
+  # keys live on the same curve, so the age wrap is an ordinary X25519 exchange
+  # with an extra tweak step. Decryption reads the OpenSSH private key container
+  # (`openssh-key-v1`), derives the X25519 scalar from the ed25519 seed with
+  # SHA-512, and reverses the exchange; ssh-rsa decryption reverses the OAEP
+  # encryption with the private exponent.
+  #
+  # Passphrase-protected keys are not supported: bcrypt_pbkdf is a separate
+  # piece of work, so the parser accepts only cipher "none" and KDF "none".
   module SSH
     ED25519_TYPE = "ssh-ed25519"
     RSA_TYPE     = "ssh-rsa"
@@ -23,6 +29,11 @@ module Age
     RSA_INFO     = "age-encryption.org/v1/ssh-rsa"
 
     RSA_MIN_BITS = 2048
+
+    # OpenSSH private key armor and container markers.
+    PRIVATE_KEY_BEGIN = "-----BEGIN OPENSSH PRIVATE KEY-----"
+    PRIVATE_KEY_END   = "-----END OPENSSH PRIVATE KEY-----"
+    PRIVATE_KEY_MAGIC = "openssh-key-v1\0"
 
     # Wraps file_key for an SSH public key, choosing the stanza type from it.
     # Accepts an authorized_keys line ("ssh-ed25519 AAAA... comment") as well
@@ -183,6 +194,137 @@ module Age
       {start, finish.to_i32}
     end
 
+    # Reads one big-endian uint32 and returns it with the bytes that follow.
+    private def self.read_u32(bytes : Bytes, offset : Int32) : {UInt32, Bytes}
+      raise Error.new("Truncated SSH key: missing uint32") if offset + 4 > bytes.size
+      value = IO::ByteFormat::BigEndian.decode(UInt32, bytes[offset, 4])
+      {value, bytes[offset + 4, bytes.size - offset - 4]}
+    end
+
+    # Fields of an unencrypted OpenSSH private key that decryption needs.
+    # `public_wire` is the SSH wire encoding of the public key, which is the
+    # tag input for both stanza types; the secret fields are copies so the
+    # decoded container can be wiped as soon as parsing finishes.
+    struct PrivateKey
+      getter type : String
+      getter public_wire : Bytes
+      getter seed : Bytes
+      getter modulus : Bytes
+      getter private_exponent : Bytes
+
+      def initialize(
+        @type : String,
+        @public_wire : Bytes,
+        @seed : Bytes = Bytes.empty,
+        @modulus : Bytes = Bytes.empty,
+        @private_exponent : Bytes = Bytes.empty,
+      )
+      end
+    end
+
+    # Parses an unencrypted `openssh-key-v1` private key from its PEM armor.
+    #
+    # The supported key types are the two age has a stanza for, ed25519 and RSA,
+    # and the only supported storage is the unencrypted container (cipher
+    # "none", KDF "none"). Every malformed input raises `Age::Error`, never an
+    # indexing or argument error.
+    def self.parse_private_key(pem : String) : PrivateKey
+      blob = decode_pem(pem)
+      begin
+        parse_container(blob)
+      ensure
+        # The container holds the seed and the RSA private parameters; the
+        # fields handed back are copies, so the original is wiped here.
+        Secure.zeroize(blob)
+      end
+    end
+
+    # Strips the PEM armor and decodes the base64 body, which may be wrapped at
+    # any column and may contain blank lines anywhere.
+    private def self.decode_pem(pem : String) : Bytes
+      begin_index = pem.index(PRIVATE_KEY_BEGIN)
+      raise Error.new("Invalid SSH private key: missing BEGIN line") unless begin_index
+      body_start = begin_index + PRIVATE_KEY_BEGIN.size
+      end_index = pem.index(PRIVATE_KEY_END, body_start)
+      raise Error.new("Invalid SSH private key: missing END line") unless end_index
+
+      body = pem[body_start, end_index - body_start]
+      compact = String.build(body.bytesize) do |io|
+        body.each_char { |char| io << char unless char.ascii_whitespace? }
+      end
+      raise Error.new("Invalid SSH private key: empty body") if compact.empty?
+
+      Format.b64_decode(compact)
+    end
+
+    # Walks the container: magic, cipher, KDF, KDF options, key count, public
+    # blob, then the private blob with its two check integers.
+    private def self.parse_container(blob : Bytes) : PrivateKey
+      magic = PRIVATE_KEY_MAGIC.to_slice
+      raise Error.new("Invalid SSH private key: bad magic") if blob.size < magic.size
+      raise Error.new("Invalid SSH private key: bad magic") unless blob[0, magic.size] == magic
+
+      cipher, rest = read_string(blob, magic.size)
+      kdf, rest = read_string(rest, 0)
+      _kdf_options, rest = read_bytes(rest, 0)
+      unless cipher == "none" && kdf == "none"
+        raise Error.new(
+          "Passphrase-protected SSH keys are not supported (cipher #{cipher}, KDF #{kdf})")
+      end
+
+      count, rest = read_u32(rest, 0)
+      raise Error.new("SSH private key must contain exactly one key") unless count == 1
+      public_wire, rest = read_bytes(rest, 0)
+      private_blob, _rest = read_bytes(rest, 0)
+
+      check1, rest = read_u32(private_blob, 0)
+      check2, rest = read_u32(rest, 0)
+      raise Error.new("Invalid SSH private key: check bytes do not match") unless check1 == check2
+
+      key_type, rest = read_string(rest, 0)
+      unless key_type == wire_type(public_wire)
+        raise Error.new("SSH private key type does not match its public key")
+      end
+
+      case key_type
+      when ED25519_TYPE
+        parse_ed25519_private(public_wire, rest)
+      when RSA_TYPE
+        parse_rsa_private(public_wire, rest)
+      else
+        raise Error.new("Unsupported SSH private key type: #{key_type}")
+      end
+    end
+
+    # The ed25519 private value is the 32-byte seed followed by the public key;
+    # only the seed is needed, and the X25519 scalar comes from hashing it.
+    private def self.parse_ed25519_private(public_wire : Bytes, bytes : Bytes) : PrivateKey
+      public_key, rest = read_bytes(bytes, 0)
+      raise Error.new("Invalid ssh-ed25519 private key: public key length") unless public_key.size == 32
+      private_key, rest = read_bytes(rest, 0)
+      raise Error.new("Invalid ssh-ed25519 private key: private key length") unless private_key.size == 64
+      _comment, _rest = read_string(rest, 0)
+
+      PrivateKey.new(ED25519_TYPE, public_wire.dup, seed: private_key[0, 32].dup)
+    end
+
+    # The RSA private blob carries six mpints after the key type: n, e, d,
+    # iqmp, p, q and then the comment. Only n and d are needed here; the
+    # Chinese remainder parameters stay unused because the modexp is a plain
+    # left-to-right square and multiply.
+    private def self.parse_rsa_private(public_wire : Bytes, bytes : Bytes) : PrivateKey
+      modulus, rest = read_mpint(bytes, 0)
+      _public_exponent, rest = read_mpint(rest, 0)
+      private_exponent, rest = read_mpint(rest, 0)
+      _iqmp, rest = read_mpint(rest, 0)
+      _prime_p, rest = read_mpint(rest, 0)
+      _prime_q, rest = read_mpint(rest, 0)
+      _comment, _rest = read_string(rest, 0)
+
+      PrivateKey.new(RSA_TYPE, public_wire.dup,
+        modulus: modulus.dup, private_exponent: private_exponent.dup)
+    end
+
     # Adapter so an SSH public key can be used anywhere a Recipient is
     # accepted, including multi-recipient encryption.
     class Recipient < Age::Recipient
@@ -194,6 +336,151 @@ module Age
 
       def wrap(file_key : Bytes) : Format::Stanza
         SSH.wrap(@public_key, file_key)
+      end
+    end
+
+    # Reads an unencrypted OpenSSH private key and unwraps the ssh stanzas
+    # addressed to it. The key type in the container decides the stanza type:
+    # an ed25519 key resolves `ssh-ed25519` stanzas and an RSA key resolves
+    # `ssh-rsa` ones.
+    #
+    # The math mirrors `wrap_ed25519` exactly: the same tag over the SSH public
+    # key wire encoding, the same tweak over that wire encoding, and the same
+    # HKDF salt of ephemeral || converted key. Anything else would not decrypt
+    # stanzas written by the `age` CLI.
+    class Identity < Age::Identity
+      @type : String
+      @public_wire : Bytes
+      @tag : Bytes
+      @x25519_private : Bytes
+      @x25519_public : Bytes
+      @rsa_modulus : Bytes
+      @rsa_private_exponent : Bytes
+
+      # *private_key* is the whole PEM text, armor included.
+      def initialize(private_key : String)
+        parsed = SSH.parse_private_key(private_key)
+        @type = parsed.type
+        @public_wire = parsed.public_wire
+        @tag = SHA256.digest(@public_wire)[0, 4]
+        @x25519_private = Bytes.empty
+        @x25519_public = Bytes.empty
+        @rsa_modulus = parsed.modulus
+        @rsa_private_exponent = parsed.private_exponent
+
+        case @type
+        when ED25519_TYPE
+          @x25519_private = clamp_ed25519_scalar(parsed.seed)
+          # The seed itself is not kept, only the X25519 scalar derived from it.
+          Secure.zeroize(parsed.seed)
+          @x25519_public = SSH.ed25519_to_x25519(@public_wire)
+        when RSA_TYPE
+          # The same floor the encryption side enforces, so a key too weak to
+          # encrypt to is also too weak to decrypt with.
+          raise Error.new("RSA key size is too small") if RSA.bit_length(@rsa_modulus) < RSA_MIN_BITS
+        else
+          raise Error.new("Unsupported SSH private key type: #{@type}")
+        end
+      end
+
+      def no_match_message : String
+        "No matching SSH recipient found"
+      end
+
+      def unwrap(stanzas : Array(Format::Stanza)) : Bytes?
+        case @type
+        when ED25519_TYPE
+          unwrap_ed25519(stanzas)
+        when RSA_TYPE
+          unwrap_rsa(stanzas)
+        end
+      end
+
+      # An ssh-ed25519 stanza carries the recipient tag and the ephemeral
+      # X25519 public key, and its body is the file key sealed under the wrap
+      # key. A stanza for another recipient is skipped quietly, and so is one
+      # whose body does not authenticate; a structurally broken stanza is a
+      # hard error because the header itself is invalid.
+      private def unwrap_ed25519(stanzas : Array(Format::Stanza)) : Bytes?
+        stanzas.each do |stanza|
+          next unless stanza.type == ED25519_TYPE
+
+          raise Error.new("ssh-ed25519 stanza must have exactly two arguments") unless stanza.args.size == 2
+          ephemeral_public = Format.b64_decode(stanza.args[1])
+          raise Error.new("ssh-ed25519 stanza ephemeral key must be 32 bytes") unless ephemeral_public.size == 32
+          next unless tag_matches?(stanza.args[0])
+
+          unless stanza.body.size == FILE_KEY_SIZE + ChaCha20Poly1305::TAG_SIZE
+            raise Error.new("ssh-ed25519 stanza body must be #{FILE_KEY_SIZE + ChaCha20Poly1305::TAG_SIZE} bytes")
+          end
+
+          begin
+            return unwrap_ed25519_body(ephemeral_public, stanza.body)
+          rescue Error
+            # The tag matched but the ciphertext did not authenticate. Treat
+            # the stanza as not ours so a later one still gets a chance, the
+            # same way X25519Identity handles a wrong recipient.
+            next
+          end
+        end
+        nil
+      end
+
+      private def unwrap_ed25519_body(ephemeral_public : Bytes, body : Bytes) : Bytes
+        shared = X25519.shared_secret(@x25519_private, ephemeral_public)
+        tweak = HKDF.sha256(Bytes.empty, @public_wire, ED25519_INFO.to_slice, ChaCha20Poly1305::KEY_SIZE)
+        tweaked = X25519.shared_secret(tweak, shared)
+
+        salt = Bytes.new(ephemeral_public.size + @x25519_public.size)
+        ephemeral_public.copy_to(salt)
+        @x25519_public.copy_to(salt + ephemeral_public.size)
+        wrap_key = HKDF.sha256(tweaked, salt, ED25519_INFO.to_slice, ChaCha20Poly1305::KEY_SIZE)
+
+        begin
+          ChaCha20Poly1305.decrypt(wrap_key, ZERO_WRAP_NONCE.to_slice, body)
+        ensure
+          Secure.zeroize(shared, tweak, tweaked, salt, wrap_key)
+        end
+      end
+
+      # An ssh-rsa stanza carries only the recipient tag; the body is the file
+      # key OAEP encrypted to the RSA public key. The tag already identifies
+      # the key, so a failed decode is a corrupt stanza and the error surfaces.
+      private def unwrap_rsa(stanzas : Array(Format::Stanza)) : Bytes?
+        stanzas.each do |stanza|
+          next unless stanza.type == RSA_TYPE
+
+          raise Error.new("ssh-rsa stanza must have exactly one argument") unless stanza.args.size == 1
+          next unless tag_matches?(stanza.args[0])
+
+          return RSA.oaep_decrypt(@rsa_modulus, @rsa_private_exponent, stanza.body, RSA_INFO)
+        end
+        nil
+      end
+
+      # True when a stanza's tag argument is the first four bytes of SHA-256
+      # over the SSH public key wire encoding. The comparison is constant time
+      # on the raw bytes, and a malformed tag is a broken header, not a skip.
+      private def tag_matches?(argument : String) : Bool
+        tag = Format.b64_decode(argument)
+        raise Error.new("SSH stanza tag must be 4 bytes") unless tag.size == 4
+        ConstantTime.eq(tag, @tag)
+      end
+
+      # The X25519 scalar for an ed25519 seed is SHA-512(seed)[0, 32], clamped
+      # exactly as the ladder clamps its input (RFC 7748 section 5). The ladder
+      # clamps again on every use, so this is not load-bearing for correctness;
+      # keeping the stored scalar canonical is what the spec checks against.
+      private def clamp_ed25519_scalar(seed : Bytes) : Bytes
+        digest = SHA512.digest(seed)
+        scalar = Bytes.new(32)
+        digest[0, 32].copy_to(scalar)
+        Secure.zeroize(digest)
+
+        scalar[0] &= 248_u8
+        scalar[31] &= 127_u8
+        scalar[31] |= 64_u8
+        scalar
       end
     end
   end

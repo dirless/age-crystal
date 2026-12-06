@@ -1,0 +1,82 @@
+name: Nightly
+
+# The checks that are too slow, or too dependent on a quiet machine, to run on
+# every push. Per-push CI stays in ci.yml; this workflow is the scheduled home
+# of the AGE_SLOW_TESTS vectors, a longer fuzz corpus, and the opt-in bench
+# budgets.
+on:
+  schedule:
+    # 03:17 UTC, an arbitrary off-peak minute so the job does not pile up with
+    # every other project that picked the top of the hour.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  slow-spec:
+    runs-on: ubuntu-latest
+    # The 1,000,000-iteration X25519 vector costs tens of minutes in a debug
+    # build, which is why it is not in the per-push suite. Release mode runs it
+    # in about a minute. The ordered checks that matter for overflow and bounds
+    # still run in debug in ci.yml, where every other spec lives.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
+        with:
+          crystal: latest
+      - run: shards install
+      - name: RFC 7748 1,000,000-iteration vector and the logN 18 fixture
+        run: AGE_SLOW_TESTS=1 crystal spec --release
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
+        with:
+          crystal: latest
+      - run: shards install
+      - name: Longer random decrypt corpus
+        # The default run in ci.yml already fuzzes 400 inputs; this is the
+        # long form, still reproducible because fuzz_spec.cr seeds its PRNG.
+        run: AGE_FUZZ_ITERATIONS=20000 crystal spec spec/fuzz_spec.cr
+
+  zeroize-ir:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
+        with:
+          crystal: latest
+      - run: shards install
+      - name: Zeroization compiles to a volatile store
+        # The wipe is only enforceable because it lowers to LLVM's volatile
+        # memset. Prove it on the optimized IR, where a plain store loop would
+        # already be gone, rather than trusting the source.
+        run: |
+          cat > zeroize_ir_check.cr <<'CRYSTAL'
+          require "./src/age-crystal"
+
+          buf = Bytes.new(32, 0x41_u8)
+          Age::Secure.zeroize(buf)
+          puts buf[0]
+          CRYSTAL
+          crystal build --release --emit llvm-ir zeroize_ir_check.cr
+          grep -E 'llvm\.memset\.p0\.i64\(ptr[^)]*i1 true' zeroize_ir_check.ll
+
+  bench:
+    # Absolute latency budgets only mean something on a quiet machine, so this
+    # job is skipped unless the repository (or a self-hosted runner) sets the
+    # AGE_BENCH_MAX_US variable, for example:
+    #   X25519 scalarmult=80;encrypt 1 MiB=4000;SHA-256 1 MiB=2000
+    if: vars.AGE_BENCH_MAX_US != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
+        with:
+          crystal: latest
+      - run: shards install
+      - run: crystal build --release -o /tmp/age-bench bench/bench.cr
+      - run: AGE_BENCH_MAX_US="${{ vars.AGE_BENCH_MAX_US }}" /tmp/age-bench

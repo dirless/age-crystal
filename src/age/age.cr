@@ -13,6 +13,13 @@ require "./armor"
 require "./ssh"
 require "./keys"
 require "./recipients"
+require "./plugin"
+require "./sha3"
+require "./mlkem"
+require "./p256"
+require "./hpke"
+require "./p256tag"
+require "./mlkem768x25519"
 
 module Age
   class Error < Exception; end
@@ -65,6 +72,16 @@ module Age
 
   def self.encrypt(data : String, recipients : Enumerable(Recipient), armor : Bool = false) : Bytes
     encrypt(data.to_slice, recipients, armor: armor)
+  end
+
+  # Single-recipient forms, so a caller holding one SSH or plugin recipient does
+  # not have to wrap it in an array just to disambiguate the overload.
+  def self.encrypt(data : Bytes, recipient : Recipient, armor : Bool = false) : Bytes
+    encrypt(data, [recipient], armor: armor)
+  end
+
+  def self.encrypt(data : String, recipient : Recipient, armor : Bool = false) : Bytes
+    encrypt(data.to_slice, [recipient], armor: armor)
   end
 
   # Encrypts with a passphrase (scrypt stanza). The work factor is the base-two
@@ -189,10 +206,15 @@ module Age
     if list.size > 1 && list.any?(&.scrypt?)
       raise Error.new("An scrypt recipient must be the only recipient for a file")
     end
+    if list.any?(&.postquantum?) && !list.all?(&.postquantum?)
+      raise Error.new("A post-quantum recipient cannot be mixed with a classical recipient")
+    end
 
     file_key = Random::Secure.random_bytes(FILE_KEY_SIZE)
     begin
-      stanzas = list.map(&.wrap(file_key))
+      # flat_map, not map: an age plugin may return several stanzas for one file
+      # key, and every stanza it returns has to reach the header.
+      stanzas = list.flat_map(&.wrap_all(file_key))
       output.write(Format.write_header(stanzas, file_key).to_slice)
       Stream.encrypt(file_key, input, output)
     ensure

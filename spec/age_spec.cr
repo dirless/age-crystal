@@ -119,6 +119,22 @@ describe Age do
         Age.decrypt(corrupted, keypair.secret_key)
       end
     end
+
+    it "accepts a single Recipient without wrapping it in an array" do
+      keypair = Age.keygen
+      sealed = Age.encrypt("one recipient", Age::X25519Recipient.new(keypair.public_key))
+
+      assert_equal "one recipient", Age.decrypt_string(sealed, keypair)
+    end
+
+    it "writes every stanza a recipient returns" do
+      recipient = Age::StanzaRecipient.new("two", ["a"], Bytes.new(32, 3_u8))
+      sealed = Age.encrypt("one stanza", recipient)
+      stanzas, _, _ = Age::Format.read_header(IO::Memory.new(sealed))
+
+      assert_equal ["two"], stanzas.map(&.type)
+      assert_equal ["a"], stanzas.first.args
+    end
   end
 
   describe "key validation" do

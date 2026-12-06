@@ -117,16 +117,67 @@ Age.encrypt(input, output, keypair.public_key, armor: true)
 Armor is streamed in both directions, so the constant-memory property holds for
 armored files too.
 
-### SSH recipients
+### SSH recipients and identities
 
-SSH public keys can be used as recipients (`ssh-ed25519` and `ssh-rsa`, the latter
-at 2048 bits or more). Only the encryption side is implemented: decrypting an
-SSH-addressed file requires a SHA-512 based conversion of the private key, which
-this shard does not implement.
+SSH keys work in both directions for `ssh-ed25519` and `ssh-rsa` (2048 bits or
+more). Encrypt to a public key, decrypt with the matching OpenSSH private key:
 
 ```crystal
 sealed = Age.encrypt("hello", Age::SSH::Recipient.new(File.read("id_ed25519.pub")))
+Age.decrypt_string(sealed, Age::SSH::Identity.new(File.read("id_ed25519")))
 ```
+
+The private key has to be an unencrypted `openssh-key-v1` container. A
+passphrase-protected key needs bcrypt_pbkdf, which this shard does not implement,
+so `Age::SSH::Identity` rejects those with an `Age::Error`.
+
+### Plugins
+
+An `age-plugin` binary can be used directly. The shard speaks the `recipient-v1`
+and `identity-v1` state machines over the plugin's stdin and stdout:
+
+```crystal
+recipient = Age::Plugin::Recipient.new(["age-plugin-example"], "age1example1...")
+sealed = Age.encrypt("hello", recipient)
+
+identity = Age::Plugin::Identity.new(["age-plugin-example"], "AGE-PLUGIN-EXAMPLE-1...")
+Age.decrypt_string(sealed, identity)
+```
+
+`Plugin::Recipient#wrap_all` returns every stanza the plugin produced, and
+`Age.encrypt` writes all of them; `#wrap` raises when a plugin answers with more
+than one stanza. Interactive messages (passphrase prompts, touch confirmation) are
+answered `fail` and raise `Age::Error`, so only non-interactive plugins work.
+
+### Post-quantum recipients
+
+`mlkem768x25519` is the ML-KEM-768 + X25519 hybrid from the age spec, interoperable
+with the Go CLI's post-quantum recipient:
+
+```crystal
+identity = Age::MLKEM768X25519Identity.new("AGE-SECRET-KEY-PQ-1...")
+sealed = Age.encrypt("hello", Age::MLKEM768X25519Recipient.new(identity.public_key))
+Age.decrypt_string(sealed, identity)
+```
+
+A file cannot be encrypted to both a post-quantum and a classical recipient, because
+that would downgrade it to the classical one; `Age.encrypt` raises `Age::Error` for
+such a mix.
+
+### P-256 hardware keys
+
+`p256tag` wraps the file key to a P-256 recipient with HPKE, tagged so a hardware
+token can tell whether a stanza is addressed to it before asking for user presence:
+
+```crystal
+recipient = Age::P256TagRecipient.new("age1tag1...")
+sealed = Age.encrypt("hello", recipient)
+```
+
+The age spec defines only the recipient side of the tagged types, leaving identities
+to plugins. `Age::P256TagIdentity` (`AGE-SECRET-KEY-TAG-1...`) is this shard's own
+encoding, useful for testing and for software-held keys, but it is not portable to
+other implementations.
 
 ## API
 
@@ -180,8 +231,8 @@ addressed to other recipients, or of types this shard does not implement, are sk
 - `Age::PublicKey`: wraps `age1...` strings
 - `Age::SecretKey`: wraps `AGE-SECRET-KEY-1...` strings; `#public_key` derives the matching public key
 - `Age::Keypair`  : holds both, returned by `Age.keygen`
-- `Age::X25519Recipient`, `Age::ScryptRecipient`, `Age::SSH::Recipient`, `Age::StanzaRecipient`: recipients for the multi-recipient API
-- `Age::X25519Identity`, `Age::ScryptIdentity`: identities for the generic `decrypt` overloads
+- `Age::X25519Recipient`, `Age::ScryptRecipient`, `Age::SSH::Recipient`, `Age::Plugin::Recipient`, `Age::P256TagRecipient`, `Age::MLKEM768X25519Recipient`, `Age::StanzaRecipient`: recipients for the multi-recipient API
+- `Age::X25519Identity`, `Age::ScryptIdentity`, `Age::SSH::Identity`, `Age::Plugin::Identity`, `Age::P256TagIdentity`, `Age::MLKEM768X25519Identity`: identities for the generic `decrypt` overloads
 - `Age::Armor`: `encode` / `detect` / `Reader` / `Writer` for the ASCII armor form
 
 The two key structs validate their prefix on construction and their length, HRP and
@@ -217,12 +268,21 @@ because memory use does not follow the payload size.
 
 ## Limitations
 
-- Recipients: native X25519, passphrase (scrypt), SSH (`ssh-ed25519` and `ssh-rsa`, encryption
-  only) and arbitrary plugin stanzas through `Age::StanzaRecipient`. There is no age plugin
-  protocol client, and SSH-addressed files cannot be decrypted here.
-- No `age-plugin` and no p256tag / mlkem768x25519 (post-quantum) recipient types.
-- Secrets are wiped with `Age::Secure.zeroize` on the way out, but Crystal has no volatile
-  store, so the wipe is best effort against an aggressive optimizer. Constant-time behaviour
+- Recipients: native X25519, passphrase (scrypt), SSH (`ssh-ed25519` and `ssh-rsa`, both
+  directions), age plugins (`Age::Plugin::Recipient` / `Age::Plugin::Identity`), and arbitrary
+  finished stanzas through `Age::StanzaRecipient`.
+- SSH private keys have to be unencrypted (`openssh-key-v1` with `cipher "none"`).
+  Passphrase-protected keys need bcrypt_pbkdf, which is not implemented, and raise `Age::Error`.
+- `p256tag` and `mlkem768x25519` are implemented as the published v1.1.0 spec defines
+  them. Upstream Go main now writes `p256tagv2` / `mlkem768p256tagv2` stanzas with a
+  different tag, and `mlkem768p256tag` (the hybrid tagged type) is not implemented.
+- HPKE is limited to empty associated data, which is all the age spec uses; a non-empty
+  AAD raises `Age::Error` rather than producing a wrong tag.
+- Plugin identities that ask the user for a passphrase or a confirmation cannot be driven:
+  those requests are refused with an `Age::Error`, so only non-interactive plugins work.
+- Secrets are wiped with `Age::Secure.zeroize`, which lowers to a volatile memset, so the
+  optimizer cannot drop the write. It cannot reach values the compiler kept in registers or
+  spilled to the stack, `String` bodies, or the runtime's own buffers. Constant-time behaviour
   is limited to `Age::ConstantTime.eq` and the branch-free primitives; there is no guarantee
   against a local attacker who observes memory or the scheduler.
 
@@ -237,8 +297,8 @@ crystal spec
 ```
 
 The suite pins the primitives against published vectors (RFC 7748, RFC 8439, RFC 4231,
-RFC 5869, RFC 7914, FIPS 180-4, BIP-173) and decrypts files recorded from the Go `age`
-CLI, including an armored passphrase file. A live interop group runs the real `age`
+RFC 5869, RFC 7914, FIPS 180-4, FIPS 202, RFC 9180 A.5, the NIST ML-KEM-768 KAT, BIP-173)
+and decrypts files recorded from the Go `age` CLI, including an armored passphrase file. A live interop group runs the real `age`
 binary when it is on `PATH` and skips otherwise. Two slow checks (the RFC 7748
 1,000,000-iteration vector and the default-work-factor passphrase fixture) run only
 with `AGE_SLOW_TESTS=1`.
@@ -246,6 +306,12 @@ with `AGE_SLOW_TESTS=1`.
 A randomized corpus in `spec/fuzz_spec.cr` feeds random and mutated ciphertexts to
 `Age.decrypt` and asserts that only `Age::Error` escapes; raise the iteration count
 with `AGE_FUZZ_ITERATIONS`.
+
+The checks that are too slow for every push live in `.github/workflows/nightly.yml`:
+the `AGE_SLOW_TESTS` vectors, a 20,000-input fuzz run, and an assertion that the
+zeroization wipe really compiles to a volatile store. `bench/bench.cr` accepts optional
+latency budgets through `AGE_BENCH_MAX_US`, which the nightly workflow uses when the
+repository variable of that name is set.
 
 ## License
 

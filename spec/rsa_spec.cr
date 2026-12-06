@@ -58,6 +58,24 @@ RSA_CIPHER_528 = "0774156cce524ffbd364861ac2444fa4cb3a6da62c100d2c0d14ed7bc30210
                  "a7b7c9bbc0eb39a27fa4be42d76e675c98b22c3e5b607afe32ccbeb8e28ca7fa" \
                  "8eec"
 
+# A 768-bit key (a 96-byte modulus), the smallest size that clears MIN_BITS and
+# still leaves room for a 16-byte message: k must be at least 2 * hLen + 2 + 16.
+# Provenance: a throwaway Python script generated p and q with Miller-Rabin,
+# derived d = e^-1 mod lcm(p-1, q-1), OAEP-encoded RSA_MSG under RSA_LABEL and
+# RSA_SEED with hashlib, then computed pow(int(EM), e, n) with CPython bignums
+# and wrote it big endian in exactly k bytes. Decryption has to walk that back.
+RSA_N_768 = "b2784e90b15ffbe6adcf252d763de1c888c042c8a891a0d385098295f9cecfcb" \
+            "4f02ec6dab68fa8b9fe7578a7c509707a2ece6259cf76e9a1dd37fa408ed7502" \
+            "5a6ca420e493397ed42efa9d0d57d4cc1bd8f134cf11c871559a344c34d2646d"
+
+RSA_D_768 = "0523266bced74afa806d528e24f5b20ea2351a9709172c107aa763ed6a43f442" \
+            "4f736f97d693ce867f635ae73f1dd8c310a58caedc7fc2cc9a35f429d9afa2d0" \
+            "8cb8de8bbf9b7550541770dfb1e2a5791305097c2fe1a1fa75f183ea97bfe377"
+
+RSA_CIPHER_768 = "20c39f653fabaa31307dc9883ff99c5b53d72f45e53c0c0a186cea19fca346b3" \
+                 "7666448a74e2f02f8f6e70c5914faf7b3cb2f7db13f1ec20731ae34e981ed16a" \
+                 "ddb591850693445469d7c14db78c5847eba858a144abb3af9675f3b81458bbe3"
+
 private def rsa_hex(value : String) : Bytes
   value.hexbytes
 end
@@ -233,6 +251,120 @@ describe Age::RSA do
     it "raises for a seed that is not 32 bytes" do
       assert_raises(ArgumentError) do
         Age::RSA.oaep_encrypt(rsa_hex(RSA_N), rsa_hex(RSA_E), rsa_hex(RSA_MSG), RSA_LABEL, Bytes.new(31))
+      end
+    end
+  end
+
+  describe ".oaep_decrypt" do
+    it "recovers the message from the pinned 768-bit ciphertext" do
+      message = Age::RSA.oaep_decrypt(
+        rsa_hex(RSA_N_768), rsa_hex(RSA_D_768), rsa_hex(RSA_CIPHER_768), RSA_LABEL)
+
+      assert_equal RSA_MSG, message.hexstring
+    end
+
+    it "inverts the OAEP encoding for the longest, shortest and empty messages" do
+      modulus = rsa_hex(RSA_N_768)
+      exponent = rsa_hex(RSA_E)
+      private_exponent = rsa_hex(RSA_D_768)
+      seed = rsa_hex(RSA_SEED)
+
+      # 96 - 2 * 32 - 2 = 30 bytes fit in the 96-byte modulus.
+      {RSA_MSG, "ff" * 30, ""}.each do |hex|
+        message = hex.empty? ? Bytes.empty : rsa_hex(hex)
+        encrypted = Age::RSA.oaep_encrypt(modulus, exponent, message, RSA_LABEL, seed)
+        assert_equal message.hexstring,
+          Age::RSA.oaep_decrypt(modulus, private_exponent, encrypted, RSA_LABEL).hexstring
+      end
+    end
+
+    it "returns exactly the message, not the padded block" do
+      # An exponent of 1 makes the decode read the OAEP block itself, so the
+      # result length proves the padding was stripped.
+      message = "sixteen byte key".to_slice
+      block = Age::RSA.oaep_encrypt(
+        rsa_hex(RSA_N_768), Bytes[1_u8], message, RSA_LABEL, Bytes.new(32, 9_u8))
+
+      recovered = Age::RSA.oaep_decrypt(rsa_hex(RSA_N_768), Bytes[1_u8], block, RSA_LABEL)
+      assert_equal message.size, recovered.size
+      assert_equal message.hexstring, recovered.hexstring
+    end
+
+    it "rejects a ciphertext that is not the modulus length" do
+      assert_raises_message(Age::Error, "ciphertext length") do
+        Age::RSA.oaep_decrypt(
+          rsa_hex(RSA_N_768), rsa_hex(RSA_D_768), rsa_hex(RSA_CIPHER_768)[0, 95], RSA_LABEL)
+      end
+    end
+
+    it "rejects a ciphertext at or above the modulus" do
+      assert_raises_message(Age::Error, "out of range") do
+        Age::RSA.oaep_decrypt(
+          rsa_hex(RSA_N_768), rsa_hex(RSA_D_768), Bytes.new(96, 0xFF_u8), RSA_LABEL)
+      end
+    end
+
+    it "rejects a decrypted block whose leading byte is not zero" do
+      block = Bytes.new(96)
+      block[0] = 1_u8
+
+      assert_raises_message(Age::Error, "leading byte") do
+        Age::RSA.oaep_decrypt(rsa_hex(RSA_N_768), Bytes[1_u8], block, RSA_LABEL)
+      end
+    end
+
+    it "rejects a label that differs from the one used to encrypt" do
+      assert_raises_message(Age::Error, "label hash") do
+        Age::RSA.oaep_decrypt(
+          rsa_hex(RSA_N_768), rsa_hex(RSA_D_768), rsa_hex(RSA_CIPHER_768), "wrong label")
+      end
+    end
+
+    it "rejects a block with no 0x01 separator" do
+      # A correct label hash, then a non-zero byte where the padding bytes
+      # should be: there is no separator for the decoder to find.
+      k = 96
+      seed = Bytes.new(32, 9_u8)
+      message = "0123456789abcdef".to_slice
+      db = Bytes.new(k - 33)
+      Age::SHA256.digest(RSA_LABEL.to_slice).copy_to(db)
+      message.copy_to(db + (db.size - message.size))
+
+      db_mask = rsa_mgf1(seed, db.size)
+      masked_db = Bytes.new(db.size)
+      db.size.times { |i| masked_db[i] = db[i] ^ db_mask[i] }
+      seed_mask = rsa_mgf1(masked_db, Age::SHA256::DIGEST_SIZE)
+      masked_seed = Bytes.new(Age::SHA256::DIGEST_SIZE)
+      masked_seed.size.times { |i| masked_seed[i] = seed[i] ^ seed_mask[i] }
+
+      block = Bytes.new(k)
+      masked_seed.copy_to(block + 1)
+      masked_db.copy_to(block + 1 + Age::SHA256::DIGEST_SIZE)
+
+      assert_raises_message(Age::Error, "separator") do
+        Age::RSA.oaep_decrypt(rsa_hex(RSA_N_768), Bytes[1_u8], block, RSA_LABEL)
+      end
+    end
+
+    it "rejects a zero private exponent and an unusable modulus" do
+      assert_raises_message(Age::Error, "private exponent is zero") do
+        Age::RSA.oaep_decrypt(rsa_hex(RSA_N_768), Bytes.new(3), rsa_hex(RSA_CIPHER_768), RSA_LABEL)
+      end
+
+      assert_raises_message(Age::Error, "too small") do
+        Age::RSA.oaep_decrypt(Bytes.new(63, 0xFF_u8), rsa_hex(RSA_D_768), Bytes.new(63, 1_u8), RSA_LABEL)
+      end
+
+      even = rsa_hex(RSA_N_768).dup
+      even[95] = even[95] & 0xFE_u8
+      assert_raises_message(Age::Error, "must be odd") do
+        Age::RSA.oaep_decrypt(even, rsa_hex(RSA_D_768), rsa_hex(RSA_CIPHER_768), RSA_LABEL)
+      end
+
+      padded = Bytes.new(rsa_hex(RSA_N_768).size + 4)
+      rsa_hex(RSA_N_768).copy_to(padded + 4)
+      assert_raises_message(Age::Error, "zero top limb") do
+        Age::RSA.oaep_decrypt(padded, rsa_hex(RSA_D_768), rsa_hex(RSA_CIPHER_768), RSA_LABEL)
       end
     end
   end

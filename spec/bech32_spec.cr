@@ -57,6 +57,19 @@ describe Age::Bech32 do
       assert_raises(Age::Error) { Age::Bech32.decode(GO_PUBLIC + "q" * 40) }
     end
 
+    it "accepts a long key when the BIP-173 length cap is disabled" do
+      # The age spec drops the 90-character limit for key encodings; a
+      # mlkem768x25519 recipient is far past it.
+      data = Bytes.new(64, 7_u8)
+      encoded = Age::Bech32.encode("age1pq", data)
+
+      assert encoded.size > 90
+      assert_raises(Age::Error) { Age::Bech32.decode(encoded) }
+      hrp, decoded = Age::Bech32.decode(encoded, nil)
+      assert_equal "age1pq", hrp
+      assert_equal data.hexstring, decoded.hexstring
+    end
+
     it "rejects non padding bits" do
       # 5-bit payload of 5 groups (25 bits) cannot carry a whole number of bytes
       # without non-zero padding.
@@ -77,6 +90,27 @@ describe Age::Bech32 do
       hrp, data = Age::Bech32.decode(encoded)
       assert_equal "age", hrp
       assert_equal 0, data.size
+    end
+
+    it "computes the checksum over the lower-case HRP" do
+      _, data = Age::Bech32.decode(GO_SECRET)
+      # An upper-case HRP has to produce the same string the age CLI does,
+      # which means a lower-case checksum and an all-upper result.
+      assert_equal GO_SECRET, Age::Bech32.encode("AGE-SECRET-KEY-", data)
+      assert_equal Age::Bech32.encode("age-secret-key-", data).upcase, Age::Bech32.encode("AGE-SECRET-KEY-", data)
+    end
+
+    it "decodes an upper-case string it encoded itself" do
+      _, data = Age::Bech32.decode(GO_SECRET)
+      encoded = Age::Bech32.encode("AGE-PLUGIN-EXAMPLE-", data)
+      assert_equal encoded, encoded.upcase
+      hrp, decoded = Age::Bech32.decode(encoded)
+      assert_equal "age-plugin-example-", hrp
+      assert_equal data.hexstring, decoded.hexstring
+    end
+
+    it "rejects a mixed-case HRP" do
+      assert_raises(Age::Error) { Age::Bech32.encode("Age", Bytes.new(32)) }
     end
   end
 end

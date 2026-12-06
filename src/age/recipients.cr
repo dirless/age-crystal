@@ -44,9 +44,28 @@ module Age
   abstract class Recipient
     abstract def wrap(file_key : Bytes) : Format::Stanza
 
+    # Every stanza this recipient needs in the header, in order.
+    #
+    # The built-in types need exactly one, so the default forwards to `#wrap`.
+    # An age plugin may legitimately need several stanzas for one file key, so
+    # `Age.encrypt` writes all of them; a plugin recipient overrides this and
+    # can leave `#wrap` raising when more than one stanza comes back.
+    def wrap_all(file_key : Bytes) : Array(Format::Stanza)
+      [wrap(file_key)]
+    end
+
     # True for passphrase recipients. The age spec allows an scrypt stanza only
     # as the sole stanza of a header, so whoever writes the header has to ask.
     def scrypt? : Bool
+      false
+    end
+
+    # True for recipients that stay secure against quantum computers. The age
+    # spec says a file SHOULD NOT be encrypted to both a post-quantum and a
+    # classical recipient, because that downgrades the file to the classical
+    # one, so `Age.encrypt` refuses the mix. Upstream Go age enforces the same
+    # rule through its "postquantum" recipient label.
+    def postquantum? : Bool
       false
     end
   end
@@ -223,7 +242,14 @@ module Age
   # so it is capped: a hostile header could otherwise ask for a multi-gigabyte
   # scrypt run.
   class ScryptIdentity < Identity
-    # Roughly the most the age CLI is willing to spend, in log2 of N.
+    # The same ceiling the Go age CLI applies by default (its own comment calls
+    # 22 about 15 seconds on a modern machine). Measured here on a release
+    # build: 2^18 is about 0.5 s and 256 MiB, 2^19 about 1.1 s and 512 MiB, 2^20
+    # about 2.4 s and 1 GiB, so the cap works out to roughly 10 s and 4 GiB.
+    # That memory number is the real cost of the cap, and the reason it is a
+    # policy choice rather than a format constant: a caller running somewhere
+    # with a tighter budget passes a smaller max_log_n instead of editing this
+    # value.
     DEFAULT_MAX_LOG_N = 22
 
     @passphrase : Bytes

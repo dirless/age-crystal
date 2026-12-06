@@ -29,6 +29,21 @@ private def decrypt_fixture(ciphertext : String, identity : Age::X25519Identity)
   String.new(plaintext.to_slice)
 end
 
+# A recipient that needs two stanzas for one file key, the way an age plugin
+# whose state machine answers with more than one stanza does.
+class TwoStanzaRecipient < Age::Recipient
+  def wrap(file_key : Bytes) : Age::Format::Stanza
+    wrap_all(file_key).first
+  end
+
+  def wrap_all(file_key : Bytes) : Array(Age::Format::Stanza)
+    [
+      Age::Format::Stanza.new("two-a", ["1"], Bytes.new(32, 1_u8)),
+      Age::Format::Stanza.new("two-b", ["2"], Bytes.new(32, 2_u8)),
+    ]
+  end
+end
+
 describe Age::X25519Recipient do
   describe "#wrap" do
     it "produces a single-argument X25519 stanza with a 32-byte body" do
@@ -277,6 +292,25 @@ describe Age::StanzaRecipient do
 
       assert_raises(ArgumentError) { recipient.wrap(Bytes.new(4)) }
     end
+  end
+end
+
+describe "multi-stanza recipients" do
+  it "writes every stanza a recipient returns" do
+    sealed = Age.encrypt("two stanzas", [TwoStanzaRecipient.new] of Age::Recipient)
+    stanzas, _, _ = Age::Format.read_header(IO::Memory.new(sealed))
+
+    assert_equal ["two-a", "two-b"], stanzas.map(&.type)
+    assert_equal ["1"], stanzas[0].args
+    assert_equal ["2"], stanzas[1].args
+  end
+
+  it "defaults wrap_all to the single stanza wrap returns" do
+    recipient = Age::X25519Recipient.new(Age.keygen.public_key)
+    file_key = Random::Secure.random_bytes(Age::FILE_KEY_SIZE)
+
+    assert_equal 1, recipient.wrap_all(file_key).size
+    assert_equal Age::X25519_STANZA_TYPE, recipient.wrap_all(file_key).first.type
   end
 end
 
