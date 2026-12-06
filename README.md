@@ -96,10 +96,11 @@ matching identities can decrypt:
 ```crystal
 Age.encrypt("shared", [alice.public_key, bob.public_key])
 
-recipients = [
+# Any mix of recipient types, as long as no scrypt recipient is among them.
+Age.encrypt("shared", [
   Age::X25519Recipient.new(alice.public_key),
-  Age::ScryptRecipient.new("passphrase"),
-]
+  Age::SSH::Recipient.new(File.read("bob.pub")),
+])
 ```
 
 ### ASCII armor
@@ -299,9 +300,9 @@ crystal spec
 The suite pins the primitives against published vectors (RFC 7748, RFC 8439, RFC 4231,
 RFC 5869, RFC 7914, FIPS 180-4, FIPS 202, RFC 9180 A.5, the NIST ML-KEM-768 KAT, BIP-173)
 and decrypts files recorded from the Go `age` CLI, including an armored passphrase file. A live interop group runs the real `age`
-binary when it is on `PATH` and skips otherwise. Two slow checks (the RFC 7748
-1,000,000-iteration vector and the default-work-factor passphrase fixture) run only
-with `AGE_SLOW_TESTS=1`.
+binary when it is on `PATH` and skips otherwise. Three slow checks (the RFC 7748
+1,000,000-iteration vector, the FIPS 180-4 1,000,000-byte SHA-512 vector, and the
+default-work-factor passphrase fixture) run only with `AGE_SLOW_TESTS=1`.
 
 A randomized corpus in `spec/fuzz_spec.cr` feeds random and mutated ciphertexts to
 `Age.decrypt` and asserts that only `Age::Error` escapes; raise the iteration count
