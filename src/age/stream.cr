@@ -2,81 +2,131 @@ module Age
   # STREAM construction as used by the age encryption format.
   # Splits plaintext into 64 KiB chunks, each encrypted with ChaCha20-Poly1305.
   # The 12-byte per-chunk nonce is: 11-byte big-endian counter || last_flag (0x00 or 0x01).
+  #
+  # Every entry point streams: chunks are read, sealed and written one at a time,
+  # so peak memory is two chunk buffers plus the tag, independent of payload size.
   module Stream
-    CHUNK_SIZE = 64 * 1024
+    CHUNK_SIZE        = 64 * 1024
+    SEALED_CHUNK_SIZE = CHUNK_SIZE + ChaCha20Poly1305::TAG_SIZE
+    NONCE_SIZE        = 16
+
+    # Size of the payload this module produces for a plaintext of that size.
+    def self.sealed_size(plaintext_size : Int) : Int32
+      full_chunks = plaintext_size == 0 ? 0 : (plaintext_size - 1) // CHUNK_SIZE
+      NONCE_SIZE + (full_chunks + 1) * ChaCha20Poly1305::TAG_SIZE + plaintext_size
+    end
 
     def self.encrypt(file_key : Bytes, plaintext : Bytes) : Bytes
-      nonce = Random::Secure.random_bytes(16)
-      stream_key = HKDF.sha256(file_key, nonce, "payload".to_slice, 32)
-
-      output = IO::Memory.new
-      output.write(nonce)
-
-      offset = 0
-      counter = 0_i64
-
-      loop do
-        chunk_end = {offset + CHUNK_SIZE, plaintext.size}.min
-        chunk = plaintext[offset, chunk_end - offset]
-        is_last = chunk_end >= plaintext.size
-
-        output.write(ChaCha20Poly1305.encrypt(stream_key, chunk_nonce(counter, is_last), chunk))
-
-        offset = chunk_end
-        counter += 1
-        break if is_last
-      end
-
+      output = IO::Memory.new(sealed_size(plaintext.size))
+      encrypt(file_key, IO::Memory.new(plaintext), output)
       output.to_slice
     end
 
-    def self.decrypt(file_key : Bytes, ciphertext : Bytes) : Bytes
-      raise Age::Error.new("STREAM ciphertext too short") if ciphertext.size < 16
-
-      nonce = ciphertext[0, 16]
+    def self.encrypt(file_key : Bytes, input : IO, output : IO) : Nil
+      nonce = Random::Secure.random_bytes(NONCE_SIZE)
       stream_key = HKDF.sha256(file_key, nonce, "payload".to_slice, 32)
-      data = ciphertext[16, ciphertext.size - 16]
+      output.write(nonce)
 
-      output = IO::Memory.new
-      offset = 0
+      # One byte past a full chunk is what tells the chunk is not the last one.
+      plain = Bytes.new(CHUNK_SIZE + 1)
+      sealed = Bytes.new(SEALED_CHUNK_SIZE)
+      chunk_nonce = Bytes.new(12)
       counter = 0_i64
-      chunk_with_tag = CHUNK_SIZE + ChaCha20Poly1305::TAG_SIZE
+      filled = 0
 
       loop do
-        remaining = data.size - offset
-        is_last = remaining <= chunk_with_tag
+        filled += read_up_to(input, plain[filled, plain.size - filled])
+        if filled > CHUNK_SIZE
+          size = CHUNK_SIZE
+          last = false
+        else
+          size = filled
+          last = true
+        end
 
-        chunk_len = is_last ? remaining : chunk_with_tag
-        chunk = data[offset, chunk_len]
+        write_chunk_nonce(chunk_nonce, counter, last)
+        ChaCha20Poly1305.encrypt(stream_key, chunk_nonce, plain[0, size], sealed[0, size + ChaCha20Poly1305::TAG_SIZE])
+        output.write(sealed[0, size + ChaCha20Poly1305::TAG_SIZE])
+        counter &+= 1
+        break if last
 
+        # Carry the lookahead byte into the next chunk after sealing this one.
+        plain[0] = plain[CHUNK_SIZE]
+        filled = 1
+      end
+    end
+
+    def self.decrypt(file_key : Bytes, ciphertext : Bytes) : Bytes
+      output = IO::Memory.new(ciphertext.size)
+      decrypt(file_key, IO::Memory.new(ciphertext), output)
+      output.to_slice
+    end
+
+    def self.decrypt(file_key : Bytes, input : IO, output : IO) : Nil
+      nonce = Bytes.new(NONCE_SIZE)
+      raise Age::Error.new("STREAM ciphertext too short") unless read_up_to(input, nonce) == NONCE_SIZE
+
+      stream_key = HKDF.sha256(file_key, nonce, "payload".to_slice, 32)
+
+      sealed = Bytes.new(SEALED_CHUNK_SIZE + 1)
+      plain = Bytes.new(CHUNK_SIZE)
+      chunk_nonce = Bytes.new(12)
+      counter = 0_i64
+      filled = 0
+
+      loop do
+        filled += read_up_to(input, sealed[filled, sealed.size - filled])
+        if filled > SEALED_CHUNK_SIZE
+          size = SEALED_CHUNK_SIZE
+          last = false
+        else
+          size = filled
+          last = true
+        end
+
+        plain_size = size - ChaCha20Poly1305::TAG_SIZE
+        raise Age::Error.new("Decryption failed: stream authentication error") if plain_size < 0
+
+        write_chunk_nonce(chunk_nonce, counter, last)
         begin
-          output.write(ChaCha20Poly1305.decrypt(stream_key, chunk_nonce(counter, is_last), chunk))
+          ChaCha20Poly1305.decrypt(stream_key, chunk_nonce, sealed[0, size], plain[0, plain_size])
         rescue Age::Error
           raise Age::Error.new("Decryption failed: stream authentication error")
         end
 
-        offset += chunk_len
-        counter += 1
-        break if is_last
-      end
+        output.write(plain[0, plain_size])
+        counter &+= 1
+        break if last
 
-      output.to_slice
+        # Carry the lookahead byte into the next chunk after opening this one.
+        sealed[0] = sealed[SEALED_CHUNK_SIZE]
+        filled = 1
+      end
     end
 
-    # Builds a 12-byte chunk nonce: 11-byte big-endian counter || last_flag.
-    private def self.chunk_nonce(counter : Int64, last : Bool) : Bytes
-      n = Bytes.new(12)
-      # Bytes 0–2 are always zero for a 64-bit counter (fits in bytes 3–10)
-      n[3] = ((counter >> 56) & 0xff).to_u8
-      n[4] = ((counter >> 48) & 0xff).to_u8
-      n[5] = ((counter >> 40) & 0xff).to_u8
-      n[6] = ((counter >> 32) & 0xff).to_u8
-      n[7] = ((counter >> 24) & 0xff).to_u8
-      n[8] = ((counter >> 16) & 0xff).to_u8
-      n[9] = ((counter >> 8) & 0xff).to_u8
-      n[10] = (counter & 0xff).to_u8
-      n[11] = last ? 0x01_u8 : 0x00_u8
-      n
+    # Fills buffer unless the stream ends first, so a short result means EOF.
+    private def self.read_up_to(io : IO, buffer : Bytes) : Int32
+      total = 0
+      while total < buffer.size
+        n = io.read(buffer[total, buffer.size - total])
+        break if n <= 0
+        total += n
+      end
+      total
+    end
+
+    # Builds a 12-byte chunk nonce in place: 11-byte big-endian counter || last_flag.
+    private def self.write_chunk_nonce(nonce : Bytes, counter : Int64, last : Bool) : Nil
+      # Bytes 0 to 2 stay zero: a 64-bit counter fits in bytes 3 to 10.
+      nonce[3] = ((counter >> 56) & 0xff).to_u8
+      nonce[4] = ((counter >> 48) & 0xff).to_u8
+      nonce[5] = ((counter >> 40) & 0xff).to_u8
+      nonce[6] = ((counter >> 32) & 0xff).to_u8
+      nonce[7] = ((counter >> 24) & 0xff).to_u8
+      nonce[8] = ((counter >> 16) & 0xff).to_u8
+      nonce[9] = ((counter >> 8) & 0xff).to_u8
+      nonce[10] = (counter & 0xff).to_u8
+      nonce[11] = last ? 0x01_u8 : 0x00_u8
     end
   end
 end

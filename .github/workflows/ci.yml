@@ -17,6 +17,11 @@ jobs:
       - run: shards install
       - run: crystal tool format --check
       - run: crystal run lib/ameba/bin/ameba.cr
+      - name: Type check with warnings as errors
+        run: |
+          for entry in spec/*.cr bench/*.cr; do
+            crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings "$entry" -o /dev/null
+          done
 
   spec:
     runs-on: ubuntu-latest

@@ -1,28 +1,70 @@
+# Pure Crystal HKDF-SHA-256 (RFC 5869).
+#
+# Expand writes every T(i) input into one reused buffer and writes the key
+# material straight into a `Bytes` of exactly the requested length, so no
+# intermediate concatenation of the full output is built.
+
 module Age
-  # HKDF-SHA-256 (RFC 5869).
   module HKDF
+    MAX_EXPAND_BLOCKS = 255
+
     def self.sha256(ikm : Bytes, salt : Bytes, info : Bytes, length : Int32) : Bytes
-      # Extract: PRK = HMAC-SHA256(salt, IKM)
-      # Per RFC 5869 §2.2: if salt is not provided, use HashLen zeros.
-      key = salt.empty? ? Bytes.new(32) : salt
-      prk = HMAC.digest(key, ikm)
-
-      # Expand: T(1) || T(2) || ... until we have `length` bytes
-      output = IO::Memory.new
-      t = Bytes.new(0)
-      counter = 0_u8
-
-      while output.pos < length
-        counter += 1_u8
-        msg = IO::Memory.new
-        msg.write(t)
-        msg.write(info)
-        msg.write_byte(counter)
-        t = HMAC.digest(prk, msg.to_slice)
-        output.write(t)
+      raise ArgumentError.new("length must not be negative") if length < 0
+      if length > MAX_EXPAND_BLOCKS * SHA256::DIGEST_SIZE
+        raise ArgumentError.new("length exceeds 255 * HashLen bytes")
       end
 
-      output.to_slice[0, length]
+      # Extract: PRK = HMAC-SHA256(salt, IKM). Per RFC 5869 section 2.2, a salt
+      # that is not provided is HashLen zero bytes, which is what the age header
+      # MAC asks for by passing `Bytes.new(0)`.
+      key = salt.empty? ? Bytes.new(SHA256::DIGEST_SIZE) : salt
+      prk = HMAC.digest(key, ikm)
+
+      output = Bytes.new(length)
+      return output if length == 0
+
+      # Expand: T(i) = HMAC(PRK, T(i-1) || info || i), with T(0) empty. The
+      # T(i-1) prefix, the info string and the counter share one buffer that is
+      # reused by every block; the digest of the block just produced overwrites
+      # the T(i-1) slot for the next round.
+      buffer = Bytes.new(SHA256::DIGEST_SIZE + info.size + 1)
+      info.copy_to(buffer + SHA256::DIGEST_SIZE)
+      counter_offset = SHA256::DIGEST_SIZE + info.size
+
+      # The first block hashes only info || 1, so it starts past the empty T(0)
+      # slot instead of hashing 32 zero bytes; later blocks prepend the previous
+      # digest there.
+      offset = SHA256::DIGEST_SIZE
+
+      # Each block digest goes into a stack buffer first: its last part is
+      # copied to the output (truncated when `length` is not a multiple of
+      # HashLen) and the whole of it becomes T(i-1) for the next block.
+      digest = StaticArray(UInt8, SHA256::DIGEST_SIZE).new(0_u8)
+      block = digest.to_slice
+
+      # One context for every block: the PRK is expanded once and then the
+      # inner and outer padding states are reset per block, so nothing is
+      # allocated per block.
+      hmac = HMAC::Context.new(prk)
+
+      written = 0
+      counter = 0_u8
+      while written < length
+        counter &+= 1_u8
+        buffer[counter_offset] = counter
+
+        hmac.reset
+        hmac.update(buffer + offset)
+        hmac.final(block)
+
+        take = Math.min(SHA256::DIGEST_SIZE, length - written)
+        block[0, take].copy_to(output + written)
+        block.copy_to(buffer)
+        offset = 0
+        written += take
+      end
+
+      output
     end
   end
 end

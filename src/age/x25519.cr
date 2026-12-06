@@ -1,66 +1,264 @@
-require "big"
-
 # Pure Crystal X25519 key exchange on Curve25519 (RFC 7748).
-# Uses BigInt field arithmetic with the Montgomery ladder.
+#
+# Field arithmetic is five 51-bit limbs held in UInt64 with UInt128 products
+# (radix 2^51). Every field operation is branch-free and allocation-free, so
+# the Montgomery ladder runs in constant time with respect to the scalar and
+# never touches the heap. The earlier BigInt version leaked the scalar through
+# the timing and allocation pattern of its multiplications and mod reductions;
+# that is why this file does its own limb arithmetic.
 
 module Age
   module X25519
-    P   = (BigInt.new(1) << 255) - BigInt.new(19)
-    A24 = BigInt.new(121665)
+    # 2^51 - 1: keeps a limb below the radix.
+    private MASK51     =  0x7FFFFFFFFFFFF_u64
+    private MASK51_128 = 0x7FFFFFFFFFFFF_u128
 
+    # 2p limb by limb: p = 2^255 - 19 is (2^51 - 19) + sum(2^51 - 1) * 2^(51i),
+    # so 2p is (2^52 - 38) + sum(2^52 - 2) * 2^(51i). Subtracting operates
+    # modulo this, then carries bring the result back below 2^255.
+    private TWO_P_0 = (1_u64 << 52) - 38
+    private TWO_P_N = (1_u64 << 52) - 2
+
+    # Field element: five limbs, little endian, limb i is the coefficient of
+    # 2^(51 * i). fe_carry keeps every limb but the first below 2^51 and may
+    # leave the first up to 19 above 2^51; fe_tobytes reduces exactly.
+    private alias Fe = StaticArray(UInt64, 5)
+
+    # u-coordinate of the Curve25519 base point, 9 as 32 little-endian bytes.
     BASE = begin
       b = Bytes.new(32)
       b[0] = 9_u8
       b
     end
 
-    private def self.add(a : BigInt, b : BigInt) : BigInt
-      (a + b) % P
+    # Load 8 little-endian bytes at offset without assuming alignment.
+    private def self.load64(s : Bytes, offset : Int32) : UInt64
+      IO::ByteFormat::LittleEndian.decode(UInt64, s[offset, 8])
     end
 
-    private def self.sub(a : BigInt, b : BigInt) : BigInt
-      r = (a - b) % P
-      r < 0 ? r + P : r
+    private def self.store64(value : UInt64, s : Bytes, offset : Int32) : Nil
+      IO::ByteFormat::LittleEndian.encode(value, s[offset, 8])
     end
 
-    private def self.mul(a : BigInt, b : BigInt) : BigInt
-      (a * b) % P
+    # Decode 32 little-endian bytes into five 51-bit limbs. The limbs hold
+    # 5 * 51 = 255 bits, so the top bit of the u-coordinate is dropped, which
+    # is exactly the masking RFC 7748 section 5 asks for.
+    private def self.fe_frombytes(s : Bytes) : Fe
+      h0 = load64(s, 0) & MASK51
+      h1 = (load64(s, 6) >> 3) & MASK51
+      h2 = (load64(s, 12) >> 6) & MASK51
+      h3 = (load64(s, 19) >> 1) & MASK51
+      h4 = (load64(s, 24) >> 12) & MASK51
+      StaticArray[h0, h1, h2, h3, h4]
     end
 
-    # Modular inverse via Fermat's little theorem: a^(p-2) mod p
-    private def self.inv(a : BigInt) : BigInt
-      pow_mod(a, P - 2, P)
+    # Propagate carries so that limbs 1..4 are below 2^51. The carry out of
+    # the top limb is folded back into limb 0 multiplied by 19, which is the
+    # reduction 2^255 = 19 (mod p). Limb 0 can be left up to 19 above 2^51;
+    # fe_frombytes accepts that, fe_mul and fe_tobytes tighten it further.
+    private def self.fe_carry(h : Fe) : Fe
+      h0 = h[0]
+      h1 = h[1]
+      h2 = h[2]
+      h3 = h[3]
+      h4 = h[4]
+
+      c = h0 >> 51
+      h0 &= MASK51
+      h1 &+= c
+      c = h1 >> 51
+      h1 &= MASK51
+      h2 &+= c
+      c = h2 >> 51
+      h2 &= MASK51
+      h3 &+= c
+      c = h3 >> 51
+      h3 &= MASK51
+      h4 &+= c
+      c = h4 >> 51
+      h4 &= MASK51
+      h0 &+= c &* 19
+
+      StaticArray[h0, h1, h2, h3, h4]
     end
 
-    private def self.pow_mod(base : BigInt, exp : BigInt, mod : BigInt) : BigInt
-      result = BigInt.new(1)
-      b = base % mod
-      e = exp
-      while e > 0
-        result = result * b % mod if (e & 1) == 1
-        b = b * b % mod
-        e >>= 1
-      end
+    # Carry chain for products, which arrive as UInt128 accumulators. Doing the
+    # shifts at double width keeps every limb inside 64 bits once it is masked.
+    private def self.fe_carry_wide(h0 : UInt128, h1 : UInt128, h2 : UInt128, h3 : UInt128,
+                                   h4 : UInt128) : Fe
+      c = h0 >> 51
+      h0 &= MASK51_128
+      h1 &+= c
+      c = h1 >> 51
+      h1 &= MASK51_128
+      h2 &+= c
+      c = h2 >> 51
+      h2 &= MASK51_128
+      h3 &+= c
+      c = h3 >> 51
+      h3 &= MASK51_128
+      h4 &+= c
+      c = h4 >> 51
+      h4 &= MASK51_128
+      h0 &+= c &* 19
+
+      fe_carry(StaticArray[h0.to_u64!, h1.to_u64!, h2.to_u64!, h3.to_u64!, h4.to_u64!])
+    end
+
+    private def self.fe_add(a : Fe, b : Fe) : Fe
+      fe_carry(StaticArray[
+        a[0] &+ b[0],
+        a[1] &+ b[1],
+        a[2] &+ b[2],
+        a[3] &+ b[3],
+        a[4] &+ b[4],
+      ])
+    end
+
+    private def self.fe_sub(a : Fe, b : Fe) : Fe
+      fe_carry(StaticArray[
+        a[0] &+ TWO_P_0 &- b[0],
+        a[1] &+ TWO_P_N &- b[1],
+        a[2] &+ TWO_P_N &- b[2],
+        a[3] &+ TWO_P_N &- b[3],
+        a[4] &+ TWO_P_N &- b[4],
+      ])
+    end
+
+    # Schoolbook product in radix 2^51. Coefficient 5 folds into coefficient 0
+    # as 2^255 = 19, so the terms that wrap take a factor of 19.
+    private def self.fe_mul(a : Fe, b : Fe) : Fe
+      a0 = a[0].to_u128
+      a1 = a[1].to_u128
+      a2 = a[2].to_u128
+      a3 = a[3].to_u128
+      a4 = a[4].to_u128
+      b0 = b[0].to_u128
+      b1 = b[1].to_u128
+      b2 = b[2].to_u128
+      b3 = b[3].to_u128
+      b4 = b[4].to_u128
+
+      h0 = a0 &* b0 &+ (a1 &* b4 &+ a2 &* b3 &+ a3 &* b2 &+ a4 &* b1) &* 19
+      h1 = a0 &* b1 &+ a1 &* b0 &+ (a2 &* b4 &+ a3 &* b3 &+ a4 &* b2) &* 19
+      h2 = a0 &* b2 &+ a1 &* b1 &+ a2 &* b0 &+ (a3 &* b4 &+ a4 &* b3) &* 19
+      h3 = a0 &* b3 &+ a1 &* b2 &+ a2 &* b1 &+ a3 &* b0 &+ a4 &* b4 &* 19
+      h4 = a0 &* b4 &+ a1 &* b3 &+ a2 &* b2 &+ a3 &* b1 &+ a4 &* b0
+
+      fe_carry_wide(h0, h1, h2, h3, h4)
+    end
+
+    # Squaring uses the doubled cross products: 15 multiplications instead of 25.
+    private def self.fe_sq(a : Fe) : Fe
+      a0 = a[0].to_u128
+      a1 = a[1].to_u128
+      a2 = a[2].to_u128
+      a3 = a[3].to_u128
+      a4 = a[4].to_u128
+
+      h0 = a0 &* a0 &+ (a1 &* a4 &+ a2 &* a3) &* 38
+      h1 = a0 &* a1 &* 2 &+ (a2 &* a4 &* 2 &+ a3 &* a3) &* 19
+      h2 = a0 &* a2 &* 2 &+ a1 &* a1 &+ a3 &* a4 &* 38
+      h3 = a0 &* a3 &* 2 &+ a1 &* a2 &* 2 &+ a4 &* a4 &* 19
+      h4 = a0 &* a4 &* 2 &+ a1 &* a3 &* 2 &+ a2 &* a2
+
+      fe_carry_wide(h0, h1, h2, h3, h4)
+    end
+
+    # Multiply by 121666, the ladder constant used as bb + 121666 * (aa - bb),
+    # which equals aa + 121665 * (aa - bb) in the field and matches the ref10
+    # ladder formulation.
+    private def self.fe_mul121666(a : Fe) : Fe
+      # 121666 is 17 bits, so a 51-bit limb can only be scaled at double width.
+      m = 121666_u128
+      fe_carry_wide(a[0].to_u128 &* m, a[1].to_u128 &* m, a[2].to_u128 &* m,
+        a[3].to_u128 &* m, a[4].to_u128 &* m)
+    end
+
+    private def self.fe_sq_times(h : Fe, count : Int32) : Fe
+      result = h
+      count.times { result = fe_sq(result) }
       result
     end
 
-    private def self.decode_u(u : Bytes) : BigInt
-      n = BigInt.new(0)
-      31.downto(0) { |i| n = (n << 8) | BigInt.new(u[i]) }
-      n & ((BigInt.new(1) << 255) - 1)
+    # a^(p-2) = a^-1 mod p, by the ref10 addition chain: 254 squarings and the
+    # 11 documented multiplications. Iteration counts are public constants, so
+    # the control flow does not depend on the value being inverted.
+    private def self.fe_invert(z : Fe) : Fe
+      z2 = fe_sq(z)           # 2
+      z8 = fe_sq_times(z2, 2) # 8
+      z9 = fe_mul(z8, z)      # 9
+      z11 = fe_mul(z9, z2)    # 11
+      z22 = fe_sq(z11)        # 22
+      z_5_0 = fe_mul(z22, z9) # 2^5 - 1
+      z_10_0 = fe_mul(fe_sq_times(z_5_0, 5), z_5_0)
+      z_20_0 = fe_mul(fe_sq_times(z_10_0, 10), z_10_0)
+      z_40_0 = fe_mul(fe_sq_times(z_20_0, 20), z_20_0)
+      z_50_0 = fe_mul(fe_sq_times(z_40_0, 10), z_10_0)
+      z_100_0 = fe_mul(fe_sq_times(z_50_0, 50), z_50_0)
+      z_200_0 = fe_mul(fe_sq_times(z_100_0, 100), z_100_0)
+      z_250_0 = fe_mul(fe_sq_times(z_200_0, 50), z_50_0)
+      z_255_5 = fe_sq_times(z_250_0, 5)
+      fe_mul(z_255_5, z11) # 2^255 - 21 = p - 2
     end
 
-    private def self.encode_u(n : BigInt) : Bytes
-      result = Bytes.new(32)
-      v = n % P
-      32.times do |i|
-        result[i] = (v % 256).to_u8
-        v //= 256
-      end
-      result
+    # Serialise as 32 little-endian bytes, fully reduced modulo p. The final
+    # subtraction is a masked select, not a branch: q is 1 when the value is at
+    # least p, and adding 19 * q while dropping the carry past bit 254 is the
+    # same as subtracting p.
+    private def self.fe_tobytes(h : Fe) : Bytes
+      t = fe_carry(fe_carry(h))
+      h0 = t[0]
+      h1 = t[1]
+      h2 = t[2]
+      h3 = t[3]
+      h4 = t[4]
+
+      q = (h0 &+ 19) >> 51
+      q = (h1 &+ q) >> 51
+      q = (h2 &+ q) >> 51
+      q = (h3 &+ q) >> 51
+      q = (h4 &+ q) >> 51
+
+      h0 &+= 19 &* q
+      c = h0 >> 51
+      h0 &= MASK51
+      h1 &+= c
+      c = h1 >> 51
+      h1 &= MASK51
+      h2 &+= c
+      c = h2 >> 51
+      h2 &= MASK51
+      h3 &+= c
+      c = h3 >> 51
+      h3 &= MASK51
+      h4 &+= c
+      h4 &= MASK51
+
+      bytes = Bytes.new(32)
+      store64(h0 | (h1 << 51), bytes, 0)
+      store64((h1 >> 13) | (h2 << 38), bytes, 8)
+      store64((h2 >> 26) | (h3 << 25), bytes, 16)
+      store64((h3 >> 39) | (h4 << 12), bytes, 24)
+      bytes
     end
 
-    # Clamp scalar per RFC 7748 §5.
+    # Exchange a and b when swap is 1, leave them alone when it is 0. mask is
+    # all ones or all zeros, so the swap is two XORs per limb with no branch.
+    private def self.fe_cswap(a : Fe, b : Fe, swap : UInt64) : {Fe, Fe}
+      mask = 0_u64 &- swap
+      t0 = (a[0] ^ b[0]) & mask
+      t1 = (a[1] ^ b[1]) & mask
+      t2 = (a[2] ^ b[2]) & mask
+      t3 = (a[3] ^ b[3]) & mask
+      t4 = (a[4] ^ b[4]) & mask
+      {
+        StaticArray[a[0] ^ t0, a[1] ^ t1, a[2] ^ t2, a[3] ^ t3, a[4] ^ t4],
+        StaticArray[b[0] ^ t0, b[1] ^ t1, b[2] ^ t2, b[3] ^ t3, b[4] ^ t4],
+      }
+    end
+
+    # Clamp the scalar per RFC 7748 section 5.
     private def self.clamp(k : Bytes) : Bytes
       z = k.dup
       z[0] &= 248_u8
@@ -69,50 +267,43 @@ module Age
       z
     end
 
-    # Montgomery ladder scalar multiplication (RFC 7748 §5).
+    # Montgomery ladder scalar multiplication (RFC 7748 section 5): 255 bits,
+    # most significant first, with the conditional swap folded into the loop.
     def self.scalarmult(k_bytes : Bytes, u_bytes : Bytes) : Bytes
       k = clamp(k_bytes)
-      u = decode_u(u_bytes)
-
-      x1 = u
-      x2 = BigInt.new(1)
-      z2 = BigInt.new(0)
-      x3 = u
-      z3 = BigInt.new(1)
-      swap = 0
+      x1 = fe_frombytes(u_bytes)
+      x2 = StaticArray[1_u64, 0_u64, 0_u64, 0_u64, 0_u64]
+      z2 = StaticArray[0_u64, 0_u64, 0_u64, 0_u64, 0_u64]
+      x3 = x1
+      z3 = StaticArray[1_u64, 0_u64, 0_u64, 0_u64, 0_u64]
+      swap = 0_u64
 
       254.downto(0) do |t|
-        k_t = (k[t >> 3].to_i32 >> (t & 7)) & 1
+        k_t = ((k[t >> 3] >> (t & 7)) & 1).to_u64
         swap ^= k_t
-        if swap != 0
-          x2, x3 = x3, x2
-          z2, z3 = z3, z2
-        end
+        x2, x3 = fe_cswap(x2, x3, swap)
+        z2, z3 = fe_cswap(z2, z3, swap)
         swap = k_t
 
-        a = add(x2, z2)
-        aa = mul(a, a)
-        b = sub(x2, z2)
-        bb = mul(b, b)
-        e = sub(aa, bb)
-        c = add(x3, z3)
-        d = sub(x3, z3)
-        da = mul(d, a)
-        cb = mul(c, b)
-        s1 = add(da, cb)
-        x3 = mul(s1, s1)
-        s2 = sub(da, cb)
-        z3 = mul(x1, mul(s2, s2))
-        x2 = mul(aa, bb)
-        z2 = mul(e, add(aa, mul(A24, e)))
+        a = fe_add(x2, z2)
+        aa = fe_sq(a)
+        b = fe_sub(x2, z2)
+        bb = fe_sq(b)
+        e = fe_sub(aa, bb)
+        c = fe_add(x3, z3)
+        d = fe_sub(x3, z3)
+        da = fe_mul(d, a)
+        cb = fe_mul(c, b)
+        x3 = fe_sq(fe_add(da, cb))
+        z3 = fe_mul(x1, fe_sq(fe_sub(da, cb)))
+        x2 = fe_mul(aa, bb)
+        z2 = fe_mul(e, fe_add(bb, fe_mul121666(e)))
       end
 
-      if swap != 0
-        x2, x3 = x3, x2
-        z2, z3 = z3, z2
-      end
+      x2, x3 = fe_cswap(x2, x3, swap)
+      z2, z3 = fe_cswap(z2, z3, swap)
 
-      encode_u(mul(x2, inv(z2)))
+      fe_tobytes(fe_mul(x2, fe_invert(z2)))
     end
 
     def self.generate_keypair : {Bytes, Bytes}

@@ -5,6 +5,9 @@ module Age
   module Format
     MAGIC = "age-encryption.org/v1"
 
+    # Cap on buffered header bytes, so hostile input cannot exhaust memory.
+    MAX_HEADER_SIZE = 1 << 20
+
     record Stanza, type : String, args : Array(String), body : Bytes
 
     # Serialises stanzas + MAC into the age header string (including the trailing newline).
@@ -94,6 +97,20 @@ module Age
       end
 
       raise Age::Error.new("Invalid age file: no '---' footer found")
+    end
+
+    # Reads and parses an age header from a stream, leaving the payload in io.
+    # Returns {stanzas, mac_bytes, header_for_mac_string}.
+    def self.read_header(io : IO) : {Array(Stanza), Bytes, String}
+      header = IO::Memory.new(256)
+      loop do
+        line = io.gets('\n', chomp: false)
+        raise Age::Error.new("Invalid age file: no '---' footer found") if line.nil?
+        header << line
+        raise Age::Error.new("Invalid age file: header too large") if header.size > MAX_HEADER_SIZE
+        break if line.starts_with?("--- ")
+      end
+      parse_header(header.to_s)
     end
 
     # Encodes body bytes in 48-byte chunks (= 64 base64 chars/line).

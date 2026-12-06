@@ -31,11 +31,11 @@ if ! out=$("$AMEBA" --no-color 2>&1); then
   echo "pre-commit: ameba is not clean" >&2
   fail=1
 fi
-# The shard has no binary entry point: the specs are what pull in every source
-# file, so type-checking them with warnings-as-errors covers the library.
-# Like any type check it only sees code something uses, so an unused method can
-# still hide a deprecation until it is called.
-for entry in spec/*.cr; do
+# The shard has no binary entry point: the specs and the benchmark harness are
+# what pull in every source file, so type-checking them with warnings as errors
+# covers the library. Like any type check it only sees code something uses, so
+# an unused method can still hide a deprecation until it is called.
+for entry in spec/*.cr bench/*.cr; do
   if ! out=$(crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings "$entry" -o /dev/null 2>&1); then
     echo "$out" | tail -40
     echo "pre-commit: the compiler reported warnings or errors for $entry" >&2

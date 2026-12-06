@@ -1,11 +1,19 @@
 # Pure Crystal SHA-256 implementation per FIPS 180-4.
-# Modeled on Crystal stdlib's Crystal::Digest::SHA1 pattern.
+#
+# The core is `Context`, a streaming state machine that buffers at most one
+# 64-byte block. `SHA256.digest` is a thin one-shot wrapper around it, so the
+# message is compressed in place out of the caller's slice and never copied.
 
 module Age
   module SHA256
     DIGEST_SIZE = 32
+    BLOCK_SIZE  = 64
+    # Largest tail needed by padding: the final partial block plus one full
+    # block for the case where the length field does not fit in the first, so
+    # two blocks (2 * BLOCK_SIZE).
+    PAD_SIZE = 128
 
-    K = {
+    K = StaticArray[
       0x428a2f98_u32, 0x71374491_u32, 0xb5c0fbcf_u32, 0xe9b5dba5_u32,
       0x3956c25b_u32, 0x59f111f1_u32, 0x923f82a4_u32, 0xab1c5ed5_u32,
       0xd807aa98_u32, 0x12835b01_u32, 0x243185be_u32, 0x550c7dc3_u32,
@@ -22,45 +30,140 @@ module Age
       0x391c0cb3_u32, 0x4ed8aa4a_u32, 0x5b9cca4f_u32, 0x682e6ff3_u32,
       0x748f82ee_u32, 0x78a5636f_u32, 0x84c87814_u32, 0x8cc70208_u32,
       0x90befffa_u32, 0xa4506ceb_u32, 0xbef9a3f7_u32, 0xc67178f2_u32,
-    }
+    ]
 
-    # Initial hash values (first 32 bits of fractional parts of square roots of first 8 primes)
-    H_INIT = [
+    # Initial hash values: the first 32 bits of the fractional parts of the
+    # square roots of the first eight primes.
+    H_INIT = StaticArray[
       0x6a09e667_u32, 0xbb67ae85_u32, 0x3c6ef372_u32, 0xa54ff53a_u32,
       0x510e527f_u32, 0x9b05688c_u32, 0x1f83d9ab_u32, 0x5be0cd19_u32,
     ]
 
-    # Compute SHA-256 digest of data. Returns 32 bytes.
-    def self.digest(data : Bytes) : Bytes
-      h = H_INIT.dup
+    # Streaming SHA-256 state. Push message bytes with `#update` as they become
+    # available and read the digest with `#final`; nothing larger than a single
+    # block is ever buffered. Call `#reset` to reuse the instance.
+    class Context
+      @state : StaticArray(UInt32, 8)
+      @block : StaticArray(UInt8, BLOCK_SIZE)
+      @block_len : Int32
+      @total_bytes : UInt64
 
-      # Pre-processing: pad message to multiple of 512 bits (64 bytes)
-      msg_len_bits = data.size.to_u64 * 8
-      padded = IO::Memory.new
-      padded.write(data.to_slice)
-      padded.write_byte(0x80_u8)
-
-      # Pad with zeros until length ≡ 56 mod 64 (leaving 8 bytes for length)
-      while padded.pos % 64 != 56
-        padded.write_byte(0x00_u8)
+      def initialize
+        @state = H_INIT
+        @block = uninitialized StaticArray(UInt8, BLOCK_SIZE)
+        @block_len = 0
+        @total_bytes = 0_u64
       end
 
-      # Append original message length in bits as big-endian 64-bit
-      padded.write_bytes(msg_len_bits, IO::ByteFormat::BigEndian)
+      # Return the context to its freshly constructed state.
+      def reset : Nil
+        @state = H_INIT
+        @block_len = 0
+        @total_bytes = 0_u64
+      end
 
-      padded_data = padded.to_slice
+      def update(data : Bytes) : Nil
+        @total_bytes &+= data.size.to_u64
+        pos = 0
 
-      # Process each 64-byte (512-bit) block
-      0.step(to: padded_data.size - 1, by: 64) do |offset|
-        block = padded_data[offset, 64]
+        # Top up a half-filled block first.
+        if @block_len > 0
+          take = Math.min(BLOCK_SIZE - @block_len, data.size)
+          data[0, take].copy_to(@block.to_slice + @block_len)
+          @block_len += take
+          pos += take
+          if @block_len == BLOCK_SIZE
+            compress(@block.to_slice)
+            @block_len = 0
+          end
+        end
 
-        # Prepare message schedule w[0..63]
-        w = uninitialized UInt32[64]
-        (0...16).each do |t|
-          w[t] = block[t * 4].to_u32 << 24 |
-                 block[t * 4 + 1].to_u32 << 16 |
-                 block[t * 4 + 2].to_u32 << 8 |
-                 block[t * 4 + 3].to_u32
+        # Whole blocks are compressed straight out of the caller's slice.
+        while data.size - pos >= BLOCK_SIZE
+          compress(data[pos, BLOCK_SIZE])
+          pos += BLOCK_SIZE
+        end
+
+        # Whatever is left over is shorter than a block, so it is copied once
+        # into the fixed buffer and completed by the next update or by #final.
+        if pos < data.size
+          data[pos, data.size - pos].copy_to(@block.to_slice)
+          @block_len = data.size - pos
+        end
+      end
+
+      def update(byte : UInt8) : Nil
+        @total_bytes &+= 1
+
+        @block[@block_len] = byte
+        @block_len += 1
+        if @block_len == BLOCK_SIZE
+          compress(@block.to_slice)
+          @block_len = 0
+        end
+      end
+
+      def final : Bytes
+        digest = Bytes.new(DIGEST_SIZE)
+        final(digest)
+        digest
+      end
+
+      # Write the digest into *dst*, which must be at least `DIGEST_SIZE`
+      # bytes. The context is left finalized; call `#reset` before reusing it.
+      def final(dst : Bytes) : Nil
+        raise IndexError.new if dst.size < DIGEST_SIZE
+
+        # Padding: 0x80, enough zeros to reach 56 mod 64, then the message
+        # length in bits as a big-endian 64-bit integer. A message that leaves
+        # 56 to 63 bytes in the final block has no room for the length, so the
+        # padding spills into a second block. Everything is written into a
+        # fixed 128-byte tail, never into a growable buffer.
+        tail = StaticArray(UInt8, PAD_SIZE).new(0_u8)
+        @block.to_slice[0, @block_len].copy_to(tail.to_slice)
+        tail[@block_len] = 0x80_u8
+
+        tail_len = @block_len < 56 ? BLOCK_SIZE : PAD_SIZE
+        bits = @total_bytes &* 8
+        8.times do |i|
+          tail[tail_len - 8 + i] = (bits >> (56 - 8 * i)).to_u8!
+        end
+
+        compress(tail.to_slice)
+        compress(tail.to_slice + BLOCK_SIZE) if tail_len == PAD_SIZE
+
+        8.times do |i|
+          word = @state[i]
+          offset = i * 4
+          dst[offset] = (word >> 24).to_u8!
+          dst[offset + 1] = (word >> 16).to_u8!
+          dst[offset + 2] = (word >> 8).to_u8!
+          dst[offset + 3] = word.to_u8!
+        end
+      end
+
+      # Compress one 64-byte block into the running state.
+      #
+      # Allocation free: the message schedule is a stack StaticArray and the
+      # working variables are plain locals, so nothing is heap allocated and no
+      # UInt32 arithmetic goes through a bounds-checked Array.
+      private def compress(block : Bytes) : Nil
+        # Every one of the 64 schedule words is written before it is read, so
+        # the buffer does not need to be zeroed first.
+        schedule = uninitialized StaticArray(UInt32, 64)
+        w = schedule.to_unsafe
+
+        # The first 16 schedule words are the block read as big-endian 32-bit
+        # integers; the remaining 48 are derived from them. Each word is four
+        # unaligned byte reads, so no per-word branch is involved.
+        bytes = block.to_unsafe
+        16.times do |t|
+          i = t * 4
+          w[t] =
+            (bytes[i].to_u32 << 24) |
+              (bytes[i + 1].to_u32 << 16) |
+              (bytes[i + 2].to_u32 << 8) |
+              bytes[i + 3].to_u32
         end
 
         (16...64).each do |t|
@@ -69,26 +172,30 @@ module Age
           w[t] = w[t - 16] &+ s0 &+ w[t - 7] &+ s1
         end
 
-        # Working variables
-        a = h[0]
-        b = h[1]
-        c = h[2]
-        d = h[3]
-        e = h[4]
-        f = h[5]
-        g = h[6]
-        hh = h[7]
+        # Fold the round constants into the schedule: one vectorizable pass over
+        # 64 words instead of a second table load inside every round.
+        constants = K
+        ku = constants.to_unsafe
+        64.times { |t| w[t] &+= ku[t] }
 
-        # 64 rounds
-        (0...64).each do |t|
+        a = @state[0]
+        b = @state[1]
+        c = @state[2]
+        d = @state[3]
+        e = @state[4]
+        f = @state[5]
+        g = @state[6]
+        h = @state[7]
+
+        64.times do |t|
           s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25)
           ch = (e & f) ^ (~e & g)
-          temp1 = hh &+ s1 &+ ch &+ K[t] &+ w[t]
+          temp1 = h &+ s1 &+ ch &+ w[t]
           s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22)
           maj = (a & b) ^ (a & c) ^ (b & c)
           temp2 = s0 &+ maj
 
-          hh = g
+          h = g
           g = f
           f = e
           e = d &+ temp1
@@ -98,25 +205,29 @@ module Age
           a = temp1 &+ temp2
         end
 
-        h[0] &+= a
-        h[1] &+= b
-        h[2] &+= c
-        h[3] &+= d
-        h[4] &+= e
-        h[5] &+= f
-        h[6] &+= g
-        h[7] &+= hh
+        @state[0] &+= a
+        @state[1] &+= b
+        @state[2] &+= c
+        @state[3] &+= d
+        @state[4] &+= e
+        @state[5] &+= f
+        @state[6] &+= g
+        @state[7] &+= h
       end
+    end
 
-      # Produce final hash value (big-endian)
-      result = Bytes.new(32)
-      (0...8).each do |i|
-        result[i * 4] = (h[i] >> 24).to_u8!
-        result[i * 4 + 1] = (h[i] >> 16).to_u8!
-        result[i * 4 + 2] = (h[i] >> 8).to_u8!
-        result[i * 4 + 3] = h[i].to_u8!
-      end
-      result
+    # Compute the SHA-256 digest of *data*. Returns 32 bytes.
+    def self.digest(data : Bytes) : Bytes
+      context = Context.new
+      context.update(data)
+      context.final
+    end
+
+    # Compute the SHA-256 digest of *data* into *dst*.
+    def self.digest(data : Bytes, dst : Bytes) : Nil
+      context = Context.new
+      context.update(data)
+      context.final(dst)
     end
   end
 end

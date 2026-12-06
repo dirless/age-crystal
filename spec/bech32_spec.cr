@@ -1,0 +1,82 @@
+require "./support/minitest_helper"
+
+describe Age::Bech32 do
+  # Produced by the Go age/keygen CLI, so these are cross-implementation vectors.
+  GO_PUBLIC = "age17accwk8nstqnhcqatugl50vepg4lkdynknghxtfv7ane07a4u9kqwky4vz"
+  GO_SECRET = "AGE-SECRET-KEY-1D0ZZT8WPR72K4VCWHXZ6AM3AH89TWQGETWLQ8HQYF4JTYXETL5ZQU2T8AE"
+
+  describe ".decode" do
+    it "decodes a Go-generated public key and round-trips it" do
+      hrp, data = Age::Bech32.decode(GO_PUBLIC)
+      assert_equal "age", hrp
+      assert_equal 32, data.size
+      assert_equal GO_PUBLIC, Age::Bech32.encode(hrp, data)
+    end
+
+    it "decodes a Go-generated secret key and round-trips it" do
+      hrp, data = Age::Bech32.decode(GO_SECRET)
+      assert_equal "age-secret-key-", hrp
+      assert_equal 32, data.size
+      assert_equal GO_SECRET, Age::Bech32.encode(hrp, data).upcase
+    end
+
+    it "accepts a fully upper-case public key" do
+      _, data = Age::Bech32.decode(GO_PUBLIC.upcase)
+      assert_equal 32, data.size
+      _, expected = Age::Bech32.decode(GO_PUBLIC)
+      assert_equal expected.hexstring, data.hexstring
+    end
+
+    it "rejects a mixed-case key" do
+      mixed = "Age1" + GO_PUBLIC[4..]
+      assert_raises(Age::Error) { Age::Bech32.decode(mixed) }
+    end
+
+    it "rejects a bad checksum" do
+      tampered = GO_PUBLIC[0, GO_PUBLIC.size - 1] + (GO_PUBLIC[-1] == 'q' ? "p" : "q")
+      assert_raises(Age::Error) { Age::Bech32.decode(tampered) }
+    end
+
+    it "rejects a character outside the charset" do
+      assert_raises(Age::Error) { Age::Bech32.decode("age1" + "b" * 58) }
+    end
+
+    it "rejects a missing separator" do
+      assert_raises(Age::Error) { Age::Bech32.decode("ageqqqqqqq") }
+    end
+
+    it "rejects an empty HRP" do
+      assert_raises(Age::Error) { Age::Bech32.decode("1" + GO_PUBLIC[4..]) }
+    end
+
+    it "rejects an empty string" do
+      assert_raises(Age::Error) { Age::Bech32.decode("") }
+    end
+
+    it "rejects a string longer than 90 characters" do
+      assert_raises(Age::Error) { Age::Bech32.decode(GO_PUBLIC + "q" * 40) }
+    end
+
+    it "rejects non padding bits" do
+      # 5-bit payload of 5 groups (25 bits) cannot carry a whole number of bytes
+      # without non-zero padding.
+      assert_raises(Age::Error) { Age::Bech32.decode("age1qqqqqqqqqqv") }
+    end
+  end
+
+  describe ".encode" do
+    it "round-trips every generated keypair" do
+      keypair = Age.keygen
+      hrp, data = Age::Bech32.decode(keypair.public_key.value)
+      assert_equal "age", hrp
+      assert_equal keypair.public_key.value, Age::Bech32.encode("age", data)
+    end
+
+    it "round-trips an empty payload" do
+      encoded = Age::Bech32.encode("age", Bytes.empty)
+      hrp, data = Age::Bech32.decode(encoded)
+      assert_equal "age", hrp
+      assert_equal 0, data.size
+    end
+  end
+end

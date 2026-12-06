@@ -14,10 +14,6 @@ module Age
     def to_s(io : IO)
       io << @value
     end
-
-    def to_unsafe : UInt8*
-      @value.to_unsafe
-    end
   end
 
   # Wraps a native age secret key string (AGE-SECRET-KEY-1...).
@@ -36,8 +32,13 @@ module Age
       io << @value
     end
 
-    def to_unsafe : UInt8*
-      @value.to_unsafe
+    # The public key matching this secret key.
+    # Costs one X25519 scalar multiplication, so pass a Keypair to Age.decrypt
+    # when both halves are already known.
+    def public_key : PublicKey
+      _, sec_bytes = Bech32.decode(@value)
+      raise Age::Error.new("Invalid identity key length") unless sec_bytes.size == 32
+      PublicKey.new(Bech32.encode("age", X25519.public_from_private(sec_bytes)))
     end
   end
 
@@ -46,6 +47,10 @@ module Age
     getter secret_key : SecretKey
 
     def initialize(@public_key : PublicKey, @secret_key : SecretKey)
+    end
+
+    def to_s(io : IO)
+      io << "Age::Keypair(" << @public_key << ')'
     end
   end
 end

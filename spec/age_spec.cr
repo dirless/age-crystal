@@ -183,3 +183,117 @@ describe Age do
     end
   end
 end
+
+# Returns the byte offset of the first byte after the "--- " footer marker, or nil.
+private def footer_mac_offset(data : Bytes) : Int32?
+  i = 0
+  while i + 4 < data.size
+    if data[i] == 10_u8 && data[i + 1] == 45_u8 && data[i + 2] == 45_u8 && data[i + 3] == 45_u8 && data[i + 4] == 32_u8
+      return i + 5
+    end
+    i += 1
+  end
+  nil
+end
+
+private def header_end_offset(data : Bytes) : Int32?
+  offset = footer_mac_offset(data)
+  return unless offset
+  i = offset
+  while i < data.size && data[i] != 10_u8
+    i += 1
+  end
+  i < data.size ? i + 1 : nil
+end
+
+describe "key handling" do
+  it "reconstructs a matching keypair from a secret key" do
+    original = Age.keygen
+    restored = Age.keypair_from_secret(original.secret_key.value)
+    assert_equal original.public_key.value, restored.public_key.value
+    assert_equal original.secret_key.value, restored.secret_key.value
+  end
+
+  it "exposes the public key of a secret key" do
+    keypair = Age.keygen
+    assert_equal keypair.public_key.value, keypair.secret_key.public_key.value
+  end
+
+  it "rejects keypair_from_secret on a malformed secret key" do
+    assert_raises(Age::Error) { Age.keypair_from_secret("AGE-SECRET-KEY-1") }
+    assert_raises(Age::Error) { Age.keypair_from_secret("not-a-key") }
+  end
+
+  it "rejects an identity whose bech32 checksum does not match" do
+    keypair = Age.keygen
+    ciphertext = Age.encrypt("secret", keypair.public_key)
+    disguised = Age::SecretKey.new("AGE-SECRET-KEY-1" + keypair.public_key.value[4..])
+    assert_raises(Age::Error) { Age.decrypt(ciphertext, disguised) }
+  end
+
+  it "decrypts with a keypair without re-deriving the public key" do
+    keypair = Age.keygen
+    ciphertext = Age.encrypt("pair path", keypair.public_key)
+    assert_equal "pair path", Age.decrypt_string(ciphertext, keypair)
+    assert_equal "pair path", Age.decrypt_string(ciphertext, keypair.secret_key)
+  end
+
+  it "never prints the secret key" do
+    keypair = Age.keygen
+    refute keypair.to_s.includes?(keypair.secret_key.value)
+  end
+end
+
+describe "streaming API" do
+  it "round-trips through IO" do
+    keypair = Age.keygen
+    plaintext = Random::Secure.random_bytes(3 * 1024 * 1024 + 17)
+    sealed = IO::Memory.new
+
+    Age.encrypt(IO::Memory.new(plaintext), sealed, keypair.public_key)
+    recovered = IO::Memory.new
+    Age.decrypt(IO::Memory.new(sealed.to_slice), recovered, keypair.secret_key)
+
+    assert_equal plaintext.hexstring, recovered.to_slice.hexstring
+  end
+
+  it "matches the buffered API output size" do
+    keypair = Age.keygen
+    plaintext = Random::Secure.random_bytes(70_000)
+    buffered = Age.encrypt(plaintext, keypair.public_key)
+    streamed = IO::Memory.new
+    Age.encrypt(IO::Memory.new(plaintext), streamed, keypair.public_key)
+    assert_equal buffered.size, streamed.size
+  end
+
+  it "round-trips an empty stream" do
+    keypair = Age.keygen
+    sealed = IO::Memory.new
+    Age.encrypt(IO::Memory.new(Bytes.empty), sealed, keypair.public_key)
+    recovered = IO::Memory.new
+    Age.decrypt(IO::Memory.new(sealed.to_slice), recovered, keypair.secret_key)
+    assert_equal 0, recovered.size
+  end
+
+  it "writes nothing for an unauthentic header" do
+    keypair = Age.keygen
+    ciphertext = Age.encrypt("payload", keypair.public_key).dup
+    offset = footer_mac_offset(ciphertext)
+    flunk "no footer found" unless offset
+    ciphertext[offset] = ciphertext[offset] == 'A'.ord.to_u8 ? 'B'.ord.to_u8 : 'A'.ord.to_u8
+
+    output = IO::Memory.new
+    assert_raises(Age::Error) do
+      Age.decrypt(IO::Memory.new(ciphertext), output, keypair.secret_key)
+    end
+    assert_equal 0, output.size
+  end
+
+  it "raises when the file has a header but no payload" do
+    keypair = Age.keygen
+    ciphertext = Age.encrypt("payload", keypair.public_key)
+    stop = header_end_offset(ciphertext)
+    flunk "no footer found" unless stop
+    assert_raises(Age::Error) { Age.decrypt(ciphertext[0, stop], keypair.secret_key) }
+  end
+end
