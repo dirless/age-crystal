@@ -16,26 +16,41 @@ module Age
     end
   end
 
-  # Wraps a native age secret key string (AGE-SECRET-KEY-1...).
+  # Wraps a native age secret key string: AGE-SECRET-KEY-1... (X25519) or
+  # AGE-SECRET-KEY-PQ-1... (post-quantum mlkem768x25519).
   # Compatible with the age CLI and filippo.io/age Go library.
   struct SecretKey
-    SECRET_KEY_PREFIX = "AGE-SECRET-KEY-1"
+    SECRET_KEY_PREFIX    = "AGE-SECRET-KEY-1"
+    PQ_SECRET_KEY_PREFIX = "AGE-SECRET-KEY-PQ-1"
 
     getter value : String
 
     def initialize(@value : String)
       raise Age::Error.new("Invalid secret key format: must start with '#{SECRET_KEY_PREFIX}'") \
-        unless @value.starts_with?(SECRET_KEY_PREFIX)
+        unless post_quantum? || @value.starts_with?(SECRET_KEY_PREFIX)
+    end
+
+    # True for an AGE-SECRET-KEY-PQ-1... identity.
+    def post_quantum? : Bool
+      @value.starts_with?(PQ_SECRET_KEY_PREFIX)
     end
 
     def to_s(io : IO)
       io << @value
     end
 
+    # Redacted: the default inspect would print the key.
+    def inspect(io : IO) : Nil
+      io << "Age::SecretKey(<redacted>)"
+    end
+
     # The public key matching this secret key.
-    # Costs one X25519 scalar multiplication, so pass a Keypair to Age.decrypt
+    # Costs one X25519 scalar multiplication (a full ML-KEM-768 key expansion
+    # for a post-quantum key), so pass a Keypair to Age.decrypt
     # when both halves are already known.
     def public_key : PublicKey
+      return MLKEM768X25519Identity.new(@value).public_key if post_quantum?
+
       _, sec_bytes = Bech32.decode(@value)
       raise Age::Error.new("Invalid identity key length") unless sec_bytes.size == 32
       PublicKey.new(Bech32.encode("age", X25519.public_from_private(sec_bytes)))
@@ -57,6 +72,11 @@ module Age
 
     def to_s(io : IO)
       io << "Age::Keypair(" << @public_key << ')'
+    end
+
+    # The default inspect would print the secret key.
+    def inspect(io : IO) : Nil
+      to_s(io)
     end
   end
 end

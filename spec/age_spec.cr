@@ -17,6 +17,91 @@ describe Age do
     end
   end
 
+  describe ".keygen_pq" do
+    it "returns post-quantum key formats" do
+      keypair = Age.keygen_pq
+      assert keypair.public_key.value.starts_with?("age1pq1")
+      assert keypair.secret_key.value.starts_with?("AGE-SECRET-KEY-PQ-1")
+      assert keypair.secret_key.post_quantum?
+      hrp, seed = Age::Bech32.decode(keypair.secret_key.value, nil)
+      assert_equal "age-secret-key-pq-", hrp
+      assert_equal 32, seed.size
+    end
+
+    it "derives the public key from the secret" do
+      keypair = Age.keygen_pq
+      identity = Age::MLKEM768X25519Identity.new(keypair.secret_key.value)
+      assert_equal identity.public_key.value, keypair.public_key.value
+      assert_equal keypair.public_key.value, keypair.secret_key.public_key.value
+      assert_equal keypair.public_key.value, Age.keypair_from_secret(keypair.secret_key.value).public_key.value
+    end
+
+    it "generates unique keypairs on each call" do
+      keypairs = Array.new(3) { Age.keygen_pq }
+      secret_keys = keypairs.map(&.secret_key.value)
+      public_keys = keypairs.map(&.public_key.value)
+      assert_equal 3, secret_keys.uniq.size
+      assert_equal 3, public_keys.uniq.size
+    end
+
+    it "round-trips through every public decrypt overload" do
+      keypair = Age.keygen_pq
+      sealed = Age.encrypt("post-quantum hello", keypair.public_key)
+      assert_equal "post-quantum hello", Age.decrypt_string(sealed, keypair)
+      assert_equal "post-quantum hello", Age.decrypt_string(sealed, keypair.secret_key)
+
+      sink = IO::Memory.new
+      Age.decrypt(IO::Memory.new(sealed), sink, keypair)
+      assert_equal "post-quantum hello", sink.to_s
+      sink = IO::Memory.new
+      Age.decrypt(IO::Memory.new(sealed), sink, keypair.secret_key)
+      assert_equal "post-quantum hello", sink.to_s
+    end
+
+    it "round-trips streaming and armored encryption to a public key" do
+      keypair = Age.keygen_pq
+      sealed = IO::Memory.new
+      Age.encrypt(IO::Memory.new("streamed"), sealed, keypair.public_key, armor: true)
+      assert_equal "streamed", Age.decrypt_string(sealed.to_slice, keypair)
+    end
+
+    it "does not decrypt with a different post-quantum key" do
+      sealed = Age.encrypt("x", Age.keygen_pq.public_key)
+      assert_raises(Age::Error) { Age.decrypt(sealed, Age.keygen_pq) }
+    end
+
+    it "does not leak the secret through to_s or inspect" do
+      keypair = Age.keygen_pq
+      refute keypair.to_s.includes?(keypair.secret_key.value)
+      refute keypair.inspect.includes?(keypair.secret_key.value[-20..])
+      refute keypair.secret_key.inspect.includes?(keypair.secret_key.value[-20..])
+    end
+
+    it "refuses to mix a post-quantum key with a classical one" do
+      pq = Age.keygen_pq.public_key
+      classical = Age.keygen.public_key
+      assert_raises(Age::Error) { Age.encrypt("mixed", [pq, classical]) }
+      assert_raises(Age::Error) { Age.encrypt("mixed", [classical, pq]) }
+    end
+
+    it "rejects a malformed post-quantum secret on use" do
+      assert_raises(Age::Error) { Age.keypair_from_secret("AGE-SECRET-KEY-PQ-1QQQQ") }
+      keypair = Age.keygen_pq
+      sealed = Age.encrypt("x", keypair.public_key)
+      assert_raises(Age::Error) { Age.decrypt(sealed, Age::SecretKey.new("AGE-SECRET-KEY-PQ-1QQQQ")) }
+    end
+
+    it "rejects a malformed post-quantum public key on use" do
+      assert_raises(Age::Error) { Age.encrypt("x", Age::PublicKey.new("age1pq1qqqq")) }
+    end
+
+    it "leaves classical keys alone" do
+      keypair = Age.keygen
+      refute keypair.secret_key.post_quantum?
+      assert_equal "ok", Age.decrypt_string(Age.encrypt("ok", keypair.public_key), keypair)
+    end
+  end
+
   describe ".encrypt / .decrypt" do
     it "round-trips plaintext bytes" do
       keypair = Age.keygen
