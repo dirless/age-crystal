@@ -47,7 +47,7 @@ describe "age interop" do
 
   describe "live age CLI" do
     it "writes ciphertext the age CLI decrypts" do
-      skip "age CLI not installed" unless AGE_CLI
+      skip_cli "age CLI not installed" unless AGE_CLI
       keypair = Age.keygen
       plaintext = Random::Secure.random_bytes(200_000)
 
@@ -61,7 +61,7 @@ describe "age interop" do
     end
 
     it "decrypts ciphertext the age CLI writes" do
-      skip "age CLI not installed" unless AGE_CLI
+      skip_cli "age CLI not installed" unless AGE_CLI
       keypair = Age.keygen
       plaintext = Random::Secure.random_bytes(65_537)
 

@@ -17,17 +17,19 @@ private def p256tag_cli : String?
   Process.find_executable("age")
 end
 
-# Whether the installed age CLI can wrap a stanza for this recipient type.
-# age 1.2.1 predates the tagged types and only knows "tag" as a plugin name, so
-# the live interop group skips unless a CLI (or plugin) really supports it.
+# Whether the installed age CLI writes a v1 "p256tag" stanza for this
+# recipient. age 1.2.1 predates the tagged types, and age 1.4.0 and later write
+# "p256tagv2" instead, which this shard does not implement yet; the live
+# interop test skips for both.
 private def p256tag_cli_supports?(recipient : String) : Bool
   cli = p256tag_cli
   return false unless cli
+  captured = IO::Memory.new
   status = Process.run(cli, args: ["-e", "-r", recipient],
     input: IO::Memory.new("x"),
-    output: Process::Redirect::Close,
+    output: captured,
     error: Process::Redirect::Close)
-  status.success?
+  status.success? && String.new(captured.to_slice).includes?("\n-> p256tag ")
 end
 
 describe Age::P256TagRecipient do
@@ -220,38 +222,16 @@ describe "p256tag headers" do
 end
 
 describe "p256tag age CLI interop" do
-  it "writes a stanza the age CLI can decrypt" do
-    cli = p256tag_cli
-    skip "age CLI not installed" unless cli
-
-    identity_string = Age::Bech32.encode(
-      Age::P256TAG_IDENTITY_HRP, Random::Secure.random_bytes(32)).upcase
-    identity = Age::P256TagIdentity.new(identity_string)
-    recipient = Age::P256TagRecipient.new(identity.public_key)
-    unless p256tag_cli_supports?(recipient.public_key.value)
-      skip "age CLI does not support p256tag recipients"
-    end
-
-    plaintext = Random::Secure.random_bytes(1_000)
-    ciphertext = Age.encrypt(plaintext, [recipient] of Age::Recipient)
-    File.tempfile("p256tag-identity") do |file|
-      file.print identity_string
-      file.flush
-      captured = IO::Memory.new
-      status = Process.run(cli, args: ["-d", "-i", file.path],
-        input: IO::Memory.new(ciphertext), output: captured, error: Process::Redirect::Close)
-      assert status.success?, "age failed to decrypt the p256tag stanza"
-      assert_equal plaintext.hexstring, captured.to_slice.hexstring
-    end
-  end
-
+  # There is no shard-to-CLI test: the CLI cannot read this shard's
+  # AGE-SECRET-KEY-TAG-1 identity encoding (the spec leaves p256tag identities
+  # to plugins), so only the CLI-to-shard direction can be checked here.
   it "decrypts a stanza the age CLI writes" do
     cli = p256tag_cli
-    skip "age CLI not installed" unless cli
+    skip_cli "age CLI not installed" unless cli
 
     identity, recipient = p256tag_keypair
     unless p256tag_cli_supports?(recipient.public_key.value)
-      skip "age CLI does not support p256tag recipients"
+      skip "age CLI does not write v1 p256tag stanzas"
     end
 
     plaintext = Random::Secure.random_bytes(777)

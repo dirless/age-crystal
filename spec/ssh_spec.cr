@@ -435,7 +435,7 @@ describe Age::SSH do
 
   describe "age CLI interop" do
     it "decrypts an age CLI file addressed to an ssh-ed25519 key" do
-      skip "age CLI or ssh-keygen not installed" unless Process.find_executable("age") && Process.find_executable("ssh-keygen")
+      skip_cli "age CLI or ssh-keygen not installed" unless Process.find_executable("age") && Process.find_executable("ssh-keygen")
 
       with_ssh_keygen("ed25519", nil, "") do |path|
         plaintext = "age CLI ssh-ed25519 to SSH::Identity\n"
@@ -447,7 +447,7 @@ describe Age::SSH do
     end
 
     it "decrypts an age CLI file addressed to an ssh-rsa key" do
-      skip "age CLI or ssh-keygen not installed" unless Process.find_executable("age") && Process.find_executable("ssh-keygen")
+      skip_cli "age CLI or ssh-keygen not installed" unless Process.find_executable("age") && Process.find_executable("ssh-keygen")
 
       with_ssh_keygen("rsa", 2048, "") do |path|
         plaintext = "age CLI ssh-rsa to SSH::Identity\n"
@@ -459,7 +459,7 @@ describe Age::SSH do
     end
 
     it "round-trips an ssh-rsa header through SSH::Identity" do
-      skip "ssh-keygen not installed" unless Process.find_executable("ssh-keygen")
+      skip_cli "ssh-keygen not installed" unless Process.find_executable("ssh-keygen")
 
       with_ssh_keygen("rsa", 2048, "") do |path|
         recipient = Age::SSH::Recipient.new(File.read("#{path}.pub"))
@@ -472,7 +472,7 @@ describe Age::SSH do
     end
 
     it "raises for a passphrase-protected key" do
-      skip "ssh-keygen not installed" unless Process.find_executable("ssh-keygen")
+      skip_cli "ssh-keygen not installed" unless Process.find_executable("ssh-keygen")
 
       with_ssh_keygen("ed25519", nil, "correct horse") do |path|
         error = assert_raises(Age::Error) { Age::SSH::Identity.new(File.read(path)) }
@@ -481,7 +481,7 @@ describe Age::SSH do
     end
 
     it "rejects an RSA key below the supported size" do
-      skip "ssh-keygen not installed" unless Process.find_executable("ssh-keygen")
+      skip_cli "ssh-keygen not installed" unless Process.find_executable("ssh-keygen")
 
       with_ssh_keygen("rsa", 1024, "") do |path|
         error = assert_raises(Age::Error) { Age::SSH::Identity.new(File.read(path)) }
@@ -492,7 +492,7 @@ describe Age::SSH do
 
   describe ".wrap_ed25519" do
     it "produces ciphertext the age CLI decrypts" do
-      skip "age CLI or ssh-keygen not installed" unless Process.find_executable("age") && Process.find_executable("ssh-keygen")
+      skip_cli "age CLI or ssh-keygen not installed" unless Process.find_executable("age") && Process.find_executable("ssh-keygen")
 
       dir = File.join(Dir.tempdir, "age-ssh-#{Random::Secure.hex(8)}")
       Dir.mkdir(dir)
@@ -522,7 +522,7 @@ describe Age::SSH do
     end
 
     it "produces ssh-rsa ciphertext the age CLI decrypts" do
-      skip "age CLI or ssh-keygen not installed" unless Process.find_executable("age") && Process.find_executable("ssh-keygen")
+      skip_cli "age CLI or ssh-keygen not installed" unless Process.find_executable("age") && Process.find_executable("ssh-keygen")
 
       dir = File.join(Dir.tempdir, "age-ssh-rsa-#{Random::Secure.hex(8)}")
       Dir.mkdir(dir)
