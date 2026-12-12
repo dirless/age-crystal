@@ -596,8 +596,11 @@ module Age
     end
 
     # FIPS 203 section 7.2 encapsulation key check: every 12-bit coefficient
-    # must already be reduced modulo q. This only inspects public data.
-    private def self.check_encapsulation_key(ek : Bytes) : Nil
+    # must already be reduced modulo q. This only inspects public data. Callers
+    # that parse an encapsulation key out of an untrusted encoding use it to
+    # reject a bad key up front instead of at the first encapsulation; the size
+    # must already have been checked.
+    def self.check_encapsulation_key(ek : Bytes) : Nil
       K.times do |i|
         poly = byte_decode(ek[i * POLY_BYTES_12, POLY_BYTES_12], 12)
         N.times do |n|
