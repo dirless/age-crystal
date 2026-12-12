@@ -106,29 +106,56 @@ module Age
 
     # ==================== modular arithmetic ====================
 
+    # Everything below that touches secret coefficients is branch-free and
+    # division-free: reductions are a multiply and a shift, or a subtraction
+    # followed by a mask-selected correction. Signed right shift of an Int32 is
+    # arithmetic, so `x >> 31` is 0 or -1 and works as a mask.
+
+    # Floor division by Q without a division instruction. M = ceil(2^36 / Q),
+    # and M * Q - 2^36 < Q, so (x * M) >> 36 is exactly floor(x / Q) for every
+    # 0 <= x < 2^24 (the error term is x * (M * Q - 2^36) < 2^24 * 2^12 = 2^36).
+    DIV_Q_MAGIC = ((1_u64 << 36) + Q - 1) // Q
+
+    # floor(x / Q) for 0 <= x < 2^24. Public so the specs can check it.
+    def self.div_q(x : UInt32) : UInt32
+      ((x.to_u64 &* DIV_Q_MAGIC) >> 36).to_u32!
+    end
+
+    # x mod Q for 0 <= x < 2^24, in [0, Q).
+    def self.reduce(x : UInt32) : Int32
+      (x &- div_q(x) &* Q).to_i32!
+    end
+
+    # (a + b) mod Q for a, b in [0, Q).
     private def self.qadd(a : Int32, b : Int32) : Int32
-      (a + b) % Q
+      sum = a &+ b &- Q
+      sum &+ ((sum >> 31) & Q)
     end
 
+    # (a - b) mod Q for a, b in [0, Q).
     private def self.qsub(a : Int32, b : Int32) : Int32
-      (a + Q - b) % Q
+      diff = a &- b
+      diff &+ ((diff >> 31) & Q)
     end
 
+    # (a * b) mod Q for a, b in [0, Q), so a * b < 2^24.
     private def self.qmul(a : Int32, b : Int32) : Int32
-      (a * b) % Q
+      reduce((a &* b).to_u32!)
     end
 
     # Compress_d (Algorithm 4): round((2^d / q) * x) mod 2^d, with ties away
     # from zero. Written as floor(((x << d) + floor(q/2)) / q) & (2^d - 1),
     # which is the same function because q is odd, so 2^d * x / q is never a
-    # half integer for x < q.
-    private def self.compress(x : Int32, d : Int32) : Int32
-      (((x << d) + Q // 2) // Q) & ((1 << d) - 1)
+    # half integer for x < q. The division is the exact multiply-and-shift
+    # `div_q` (the numerator is below 2^23 for d <= 11).
+    def self.compress(x : Int32, d : Int32) : Int32
+      numerator = ((x << d) &+ Q // 2).to_u32!
+      div_q(numerator).to_i32! & ((1 << d) - 1)
     end
 
     # Decompress_d (Algorithm 5): round((q / 2^d) * y).
     private def self.decompress(y : Int32, d : Int32) : Int32
-      (Q * y + (1 << (d - 1))) >> d
+      (Q &* y &+ (1 << (d - 1))) >> d
     end
 
     private def self.compress_poly(poly : Poly, d : Int32) : Poly
@@ -159,18 +186,23 @@ module Age
 
     # ByteEncode_d (Algorithm 5): pack 256 d-bit coefficients into 32 * d
     # bytes, least significant bit first, as FIPS 203 section 4.2.1 specifies.
-    private def self.byte_encode(poly : Poly, d : Int32) : Bytes
-      output = Bytes.new(32 * d)
+    # Branch-free: every coefficient bit is ORed in unconditionally, and the
+    # output position depends only on the loop indices.
+    private def self.byte_encode_into(poly : Poly, d : Int32, output : Bytes) : Nil
+      output[0, 32 * d].fill(0_u8)
       N.times do |i|
         value = poly[i]
         bit = i * d
         d.times do |b|
-          if (value >> b) & 1 != 0
-            position = bit + b
-            output[position // 8] |= (1_u8 << (position % 8))
-          end
+          position = bit + b
+          output[position // 8] |= (((value >> b) & 1).to_u8! << (position % 8))
         end
       end
+    end
+
+    private def self.byte_encode(poly : Poly, d : Int32) : Bytes
+      output = Bytes.new(32 * d)
+      byte_encode_into(poly, d, output)
       output
     end
 
@@ -311,21 +343,53 @@ module Age
         b = 0
         eta.times do |k|
           bit = start + k
-          a += (input[bit // 8].to_i32 >> (bit % 8)) & 1
+          a &+= (input[bit // 8].to_i32 >> (bit % 8)) & 1
           bit += eta
-          b += (input[bit // 8].to_i32 >> (bit % 8)) & 1
+          b &+= (input[bit // 8].to_i32 >> (bit % 8)) & 1
         end
-        poly[i] = (a - b) % Q
+        diff = a &- b
+        poly[i] = diff &+ ((diff >> 31) & Q)
       end
       poly
     end
 
-    # PRF_eta (FIPS 203 section 4.1): SHAKE256(seed || counter, 64 * eta).
-    private def self.prf(seed : Bytes, counter : Int32, eta : Int32) : Bytes
+    # Marks *bytes* as public for the constant-time check in spec/ct, which
+    # redefines this method to tell Valgrind that the value may be branched on.
+    # It is only ever applied to values the algorithm publishes anyway (the
+    # matrix seed rho, which is part of the encapsulation key). A no-op here.
+    private def self.declassify(bytes : Bytes) : Nil
+    end
+
+    # Wipes local polynomial arrays and polynomials in place. A macro, because
+    # a method would receive a copy and wipe that instead. Copies the compiler
+    # made on the stack or in registers (a Poly passed or returned by value)
+    # stay out of reach, as src/age/secure.cr documents.
+    private macro wipe(*vars)
+      {% for v in vars %}
+        Secure.zeroize({{ v }}.to_slice)
+      {% end %}
+    end
+
+    # Stores a polynomial into an existing local in place, so the local that
+    # `wipe` clears in an `ensure` is the one that holds the secret.
+    private macro assign(var, value)
+      {{ var }}.to_slice.copy_from(({{ value }}).to_slice)
+    end
+
+    # PRF_eta (FIPS 203 section 4.1) followed by SamplePolyCBD:
+    # SHAKE256(seed || counter, 64 * eta) read as a centered binomial. The seed
+    # is secret, so the input buffer and the PRF output are wiped here.
+    private def self.sample_prf(seed : Bytes, counter : Int32, eta : Int32) : Poly
       input = Bytes.new(seed.size + 1)
-      seed.copy_to(input)
-      input[seed.size] = counter.to_u8!
-      SHA3::SHAKE256.digest(input, 64 * eta)
+      output = Bytes.new(64 * eta)
+      begin
+        seed.copy_to(input)
+        input[seed.size] = counter.to_u8!
+        SHA3::SHAKE256.digest(input, output)
+        sample_cbd(output, eta)
+      ensure
+        Secure.zeroize(input, output)
+      end
     end
 
     # Â[i][j] = SampleNTT(XOF(rho || j || i)). The two index bytes are the
@@ -341,25 +405,30 @@ module Age
     private def self.k_pke_keygen(d : Bytes) : {Bytes, Bytes}
       # (rho, sigma) <- G(d || k)
       input = Bytes.new(d.size + 1)
-      d.copy_to(input)
-      input[d.size] = K.to_u8!
-      expanded = SHA3::SHA3512.digest(input)
-      rho = expanded[0, 32]
-      sigma = expanded[32, 32]
+      expanded = Bytes.new(64)
 
       # s and e are secret; their NTT images are too. Wipe them on the way out.
       s = StaticArray(Poly, K).new(ZERO_POLY)
       e = StaticArray(Poly, K).new(ZERO_POLY)
       s_hat = StaticArray(Poly, K).new(ZERO_POLY)
       e_hat = StaticArray(Poly, K).new(ZERO_POLY)
+      accumulator = ZERO_POLY
+      product = ZERO_POLY
       begin
+        d.copy_to(input)
+        input[d.size] = K.to_u8!
+        SHA3::SHA3512.digest(input, expanded)
+        rho = expanded[0, 32]
+        sigma = expanded[32, 32]
+        declassify(rho)
+
         counter = 0
         K.times do |i|
-          s[i] = sample_cbd(prf(sigma, counter, ETA1), ETA1)
+          s[i] = sample_prf(sigma, counter, ETA1)
           counter += 1
         end
         K.times do |i|
-          e[i] = sample_cbd(prf(sigma, counter, ETA1), ETA1)
+          e[i] = sample_prf(sigma, counter, ETA1)
           counter += 1
         end
         K.times do |i|
@@ -368,7 +437,6 @@ module Age
         end
 
         t_hat = StaticArray(Poly, K).new(ZERO_POLY)
-        accumulator = ZERO_POLY
         K.times do |i|
           accumulator = ZERO_POLY
           K.times do |j|
@@ -379,20 +447,15 @@ module Age
         end
 
         ek = Bytes.new(PUBLIC_KEY_SIZE)
-        K.times { |i| byte_encode(t_hat[i], 12).copy_to(ek + i * POLY_BYTES_12) }
+        K.times { |i| byte_encode_into(t_hat[i], 12, ek[i * POLY_BYTES_12, POLY_BYTES_12]) }
         rho.copy_to(ek + K * POLY_BYTES_12)
 
         dk = Bytes.new(K * POLY_BYTES_12)
-        K.times { |i| byte_encode(s_hat[i], 12).copy_to(dk + i * POLY_BYTES_12) }
+        K.times { |i| byte_encode_into(s_hat[i], 12, dk[i * POLY_BYTES_12, POLY_BYTES_12]) }
         {ek, dk}
       ensure
-        K.times do |i|
-          Secure.zeroize(s[i].to_slice)
-          Secure.zeroize(e[i].to_slice)
-          Secure.zeroize(s_hat[i].to_slice)
-          Secure.zeroize(e_hat[i].to_slice)
-        end
-        Secure.zeroize(sigma)
+        wipe(s, e, s_hat, e_hat, accumulator, product)
+        Secure.zeroize(input, expanded)
       end
     end
 
@@ -406,23 +469,30 @@ module Age
       y = StaticArray(Poly, K).new(ZERO_POLY)
       e1 = StaticArray(Poly, K).new(ZERO_POLY)
       y_hat = StaticArray(Poly, K).new(ZERO_POLY)
-
-      counter = 0
-      K.times do |i|
-        y[i] = sample_cbd(prf(randomness, counter, ETA1), ETA1)
-        counter += 1
-      end
-      K.times do |i|
-        e1[i] = sample_cbd(prf(randomness, counter, ETA2), ETA2)
-        counter += 1
-      end
-      e2 = sample_cbd(prf(randomness, counter, ETA2), ETA2)
-      mu = decompress_poly(byte_decode(message, 1), 1)
+      e2 = ZERO_POLY
+      bits = ZERO_POLY
+      mu = ZERO_POLY
+      v = ZERO_POLY
+      accumulator = ZERO_POLY
+      product = ZERO_POLY
+      compressed = ZERO_POLY
       begin
+        counter = 0
+        K.times do |i|
+          y[i] = sample_prf(randomness, counter, ETA1)
+          counter += 1
+        end
+        K.times do |i|
+          e1[i] = sample_prf(randomness, counter, ETA2)
+          counter += 1
+        end
+        assign(e2, sample_prf(randomness, counter, ETA2))
+        assign(bits, byte_decode(message, 1))
+        assign(mu, decompress_poly(bits, 1))
+
         K.times { |i| y_hat[i] = ntt(y[i]) }
 
         u = StaticArray(Poly, K).new(ZERO_POLY)
-        accumulator = ZERO_POLY
         K.times do |i|
           accumulator = ZERO_POLY
           K.times do |j|
@@ -442,18 +512,14 @@ module Age
 
         ciphertext = Bytes.new(CIPHERTEXT_SIZE)
         K.times do |i|
-          byte_encode(compress_poly(u[i], DU), DU).copy_to(ciphertext + i * POLY_BYTES_DU)
+          compressed = compress_poly(u[i], DU)
+          byte_encode_into(compressed, DU, ciphertext[i * POLY_BYTES_DU, POLY_BYTES_DU])
         end
-        byte_encode(compress_poly(v, DV), DV).copy_to(ciphertext + K * POLY_BYTES_DU)
+        compressed = compress_poly(v, DV)
+        byte_encode_into(compressed, DV, ciphertext[K * POLY_BYTES_DU, POLY_BYTES_DV])
         ciphertext
       ensure
-        K.times do |i|
-          Secure.zeroize(y[i].to_slice)
-          Secure.zeroize(e1[i].to_slice)
-          Secure.zeroize(y_hat[i].to_slice)
-        end
-        Secure.zeroize(e2.to_slice)
-        Secure.zeroize(mu.to_slice)
+        wipe(y, e1, y_hat, e2, bits, mu, v, accumulator, product, compressed)
       end
     end
 
@@ -461,6 +527,9 @@ module Age
     private def self.k_pke_decrypt(dk_pke : Bytes, ciphertext : Bytes) : Poly
       s_hat = StaticArray(Poly, K).new(ZERO_POLY)
       u = StaticArray(Poly, K).new(ZERO_POLY)
+      accumulator = ZERO_POLY
+      product = ZERO_POLY
+      w = ZERO_POLY
       begin
         K.times do |i|
           s_hat[i] = byte_decode(dk_pke[i * POLY_BYTES_12, POLY_BYTES_12], 12)
@@ -468,20 +537,16 @@ module Age
         end
         v = decompress_poly(byte_decode(ciphertext[K * POLY_BYTES_DU, POLY_BYTES_DV], DV), DV)
 
-        accumulator = ZERO_POLY
         K.times do |i|
           product = multiply_ntts(s_hat[i], ntt(u[i]))
           N.times { |n| accumulator[n] = qadd(accumulator[n], product[n]) }
         end
         # w = v' - NTT^-1(s_hat^T o NTT(u')), then Compress_1, which the
         # caller serialises with ByteEncode_1.
-        w = poly_sub(v, inv_ntt(accumulator))
+        assign(w, poly_sub(v, inv_ntt(accumulator)))
         compress_poly(w, 1)
       ensure
-        K.times do |i|
-          Secure.zeroize(s_hat[i].to_slice)
-          Secure.zeroize(u[i].to_slice)
-        end
+        wipe(s_hat, u, accumulator, product, w)
       end
     end
 
@@ -502,13 +567,17 @@ module Age
       z = seed[32, 32]
 
       ek_pke, dk_pke = k_pke_keygen(d)
-      ek = ek_pke
-      dk = Bytes.new(SECRET_KEY_SIZE)
-      dk_pke.copy_to(dk)
-      ek.copy_to(dk + K * POLY_BYTES_12)
-      SHA3::SHA3256.digest(ek).copy_to(dk + K * POLY_BYTES_12 + PUBLIC_KEY_SIZE)
-      z.copy_to(dk + K * POLY_BYTES_12 + PUBLIC_KEY_SIZE + 32)
-      {ek, dk}
+      begin
+        ek = ek_pke
+        dk = Bytes.new(SECRET_KEY_SIZE)
+        dk_pke.copy_to(dk)
+        ek.copy_to(dk + K * POLY_BYTES_12)
+        SHA3::SHA3256.digest(ek).copy_to(dk + K * POLY_BYTES_12 + PUBLIC_KEY_SIZE)
+        z.copy_to(dk + K * POLY_BYTES_12 + PUBLIC_KEY_SIZE + 32)
+        {ek, dk}
+      ensure
+        Secure.zeroize(dk_pke)
+      end
     end
 
     # Encapasulates to *ek* with an explicitly given 32-byte message seed, so a
@@ -526,18 +595,20 @@ module Age
       check_encapsulation_key(ek)
 
       message = seed.dup
+      input = Bytes.new(MESSAGE_SIZE + 32)
+      expanded = Bytes.new(64)
       begin
         # (K, r) <- G(m || H(ek))
-        input = Bytes.new(MESSAGE_SIZE + 32)
         message.copy_to(input)
         SHA3::SHA3256.digest(ek).copy_to(input + MESSAGE_SIZE)
-        expanded = SHA3::SHA3512.digest(input)
-        shared_secret = expanded[0, SHARED_SECRET_SIZE]
-        randomness = expanded[SHARED_SECRET_SIZE, 32]
-        ciphertext = k_pke_encrypt(ek, message, randomness)
+        SHA3::SHA3512.digest(input, expanded)
+        # The shared secret is returned, so it gets its own buffer and the
+        # expanded block (which also holds r) can be wiped whole.
+        shared_secret = expanded[0, SHARED_SECRET_SIZE].dup
+        ciphertext = k_pke_encrypt(ek, message, expanded[SHARED_SECRET_SIZE, 32])
         {ciphertext, shared_secret}
       ensure
-        Secure.zeroize(message)
+        Secure.zeroize(message, input, expanded)
       end
     end
 
@@ -560,38 +631,47 @@ module Age
       h = dk[K * POLY_BYTES_12 + PUBLIC_KEY_SIZE, 32]
       z = dk[K * POLY_BYTES_12 + PUBLIC_KEY_SIZE + 32, 32]
 
-      message_poly = k_pke_decrypt(dk_pke, ciphertext)
-      message = byte_encode(message_poly, 1)
-
+      message_poly = ZERO_POLY
+      message = Bytes.new(MESSAGE_SIZE)
       # (K', r') <- G(m' || h). Both halves are secret, so the buffers are
       # wiped on the way out; the returned key is a separate slice because the
       # implicit rejection below needs to select between two keys.
       input = Bytes.new(MESSAGE_SIZE + 32)
-      message.copy_to(input)
-      h.copy_to(input + MESSAGE_SIZE)
-      expanded = SHA3::SHA3512.digest(input)
-      shared_secret = expanded[0, SHARED_SECRET_SIZE]
-      randomness = expanded[SHARED_SECRET_SIZE, 32].dup
+      expanded = Bytes.new(64)
+      rejection_input = Bytes.new(z.size + ciphertext.size)
+      rejection_key = Bytes.new(SHARED_SECRET_SIZE)
       begin
+        assign(message_poly, k_pke_decrypt(dk_pke, ciphertext))
+        byte_encode_into(message_poly, 1, message)
+
+        message.copy_to(input)
+        h.copy_to(input + MESSAGE_SIZE)
+        SHA3::SHA3512.digest(input, expanded)
+        shared_secret = expanded[0, SHARED_SECRET_SIZE]
+
         # c' <- K-PKE.Encrypt(ek, m', r') and the implicit rejection key
         # K_bar <- J(z || c).
-        reencrypted = k_pke_encrypt(ek_pke, message, randomness)
-        rejection_input = Bytes.new(z.size + ciphertext.size)
         z.copy_to(rejection_input)
         ciphertext.copy_to(rejection_input + z.size)
-        rejection_key = SHA3::SHAKE256.digest(rejection_input, SHARED_SECRET_SIZE)
+        SHA3::SHAKE256.digest(rejection_input, rejection_key)
 
-        # Constant time: compare, then replace K' with K_bar byte by byte
-        # through a mask instead of branching on the comparison result.
-        matched = ConstantTime.eq(reencrypted, ciphertext)
-        mask = 0_u8 &- (matched ? 0_u8 : 1_u8)
-        result = Bytes.new(SHARED_SECRET_SIZE)
-        SHARED_SECRET_SIZE.times do |i|
-          result[i] = shared_secret[i] ^ ((shared_secret[i] ^ rejection_key[i]) & mask)
+        reencrypted = k_pke_encrypt(ek_pke, message, expanded[SHARED_SECRET_SIZE, 32])
+        begin
+          # Constant time: compare, then replace K' with K_bar byte by byte
+          # through a mask. `eq_mask` is 0xFF on a match, so the rejection mask
+          # is its complement; no branch ever sees the comparison result.
+          reject = ~ConstantTime.eq_mask(reencrypted, ciphertext)
+          result = Bytes.new(SHARED_SECRET_SIZE)
+          SHARED_SECRET_SIZE.times do |i|
+            result[i] = shared_secret[i] ^ ((shared_secret[i] ^ rejection_key[i]) & reject)
+          end
+          result
+        ensure
+          Secure.zeroize(reencrypted)
         end
-        result
       ensure
-        Secure.zeroize(message, randomness, expanded, input)
+        wipe(message_poly)
+        Secure.zeroize(message, input, expanded, rejection_input, rejection_key)
       end
     end
 

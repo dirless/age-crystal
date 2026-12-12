@@ -1,0 +1,18 @@
+# Boehm GC scans uninitialised stack words conservatively at startup, which
+# memcheck reports. Only frames whose innermost function is the collector are
+# suppressed; anything reported inside Age:: code still fails the run.
+{
+   boehm_gc_cond
+   Memcheck:Cond
+   fun:GC_*
+}
+{
+   boehm_gc_value8
+   Memcheck:Value8
+   fun:GC_*
+}
+{
+   boehm_gc_addr8
+   Memcheck:Addr8
+   fun:GC_*
+}

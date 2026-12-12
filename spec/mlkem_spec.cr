@@ -281,3 +281,37 @@ describe Age::MLKEM768 do
     end
   end
 end
+
+# The division-free reductions must agree with the plain formulas everywhere
+# they can be called, which is cheap enough to check exhaustively.
+describe "Age::MLKEM768 division-free arithmetic" do
+  it "div_q and reduce match / and % for every input below 2^24" do
+    q = Age::MLKEM768::Q.to_u32
+    (0_u32...(1_u32 << 24)).each do |x|
+      assert_equal x // q, Age::MLKEM768.div_q(x) if Age::MLKEM768.div_q(x) != x // q
+      assert_equal (x % q).to_i32, Age::MLKEM768.reduce(x) if Age::MLKEM768.reduce(x) != (x % q).to_i32
+    end
+  end
+
+  it "compress equals the original floor-division formula for every x in 0...Q and every d used" do
+    q = Age::MLKEM768::Q
+    [1, 4, 10, 11, 5].each do |d|
+      q.times do |x|
+        expected = (((x << d) + q // 2) // q) & ((1 << d) - 1)
+        actual = Age::MLKEM768.compress(x, d)
+        assert_equal expected, actual if actual != expected
+      end
+    end
+  end
+
+  it "compress is the exact FIPS 203 rounding round(2^d x / q) mod 2^d" do
+    q = Age::MLKEM768::Q
+    [1, 4, 10].each do |d|
+      q.times do |x|
+        # Integer rounding of 2^d * x / q: compare 2 * 2^d * x with (2k + 1) * q.
+        k = ((x << d) * 2 + q) // (2 * q)
+        assert_equal k & ((1 << d) - 1), Age::MLKEM768.compress(x, d) if Age::MLKEM768.compress(x, d) != (k & ((1 << d) - 1))
+      end
+    end
+  end
+end

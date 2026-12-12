@@ -193,6 +193,26 @@ module Age
       end
     end
 
+    # One-shot SealBase / OpenBase tail: derive the context, use it once, wipe
+    # its key material.
+    def self.seal_once(suite_id : Bytes, shared_secret : Bytes, info : Bytes, aad : Bytes, plaintext : Bytes) : Bytes
+      context = key_schedule(suite_id, shared_secret, info)
+      begin
+        context.seal(aad, plaintext)
+      ensure
+        context.wipe
+      end
+    end
+
+    def self.open_once(suite_id : Bytes, shared_secret : Bytes, info : Bytes, aad : Bytes, ciphertext : Bytes) : Bytes
+      context = key_schedule(suite_id, shared_secret, info)
+      begin
+        context.open(aad, ciphertext)
+      ensure
+        context.wipe
+      end
+    end
+
     # An HPKE encryption context (RFC 9180 section 5.2). It owns the AEAD key,
     # the base nonce, the exporter secret and the sequence number, so one
     # context can seal or open several messages in order.
@@ -206,6 +226,12 @@ module Age
 
       def initialize(@suite_id : Bytes, @key : Bytes, @base_nonce : Bytes, @exporter_secret : Bytes)
         @sequence = 0_u64
+      end
+
+      # Overwrites the AEAD key, base nonce and exporter secret. Call it when
+      # the context is finished; it cannot be used afterwards.
+      def wipe : Nil
+        Secure.zeroize(@key, @base_nonce, @exporter_secret)
       end
 
       # ContextS.Seal: AEAD seal with the sequence nonce, then advance.
@@ -378,7 +404,7 @@ module Age
                     pk_recipient : Bytes? = nil) : {Bytes, Bytes}
         shared_secret, enc = encap(recipient, nil, pk_recipient)
         begin
-          {enc, HPKE.key_schedule(suite_id, shared_secret, info).seal(aad, plaintext)}
+          {enc, HPKE.seal_once(suite_id, shared_secret, info, aad, plaintext)}
         ensure
           Secure.zeroize(shared_secret)
         end
@@ -389,7 +415,7 @@ module Age
                     pk_recipient : Bytes? = nil) : Bytes
         shared_secret = decap(enc, private_key, pk_recipient)
         begin
-          HPKE.key_schedule(suite_id, shared_secret, info).open(aad, ciphertext)
+          HPKE.open_once(suite_id, shared_secret, info, aad, ciphertext)
         ensure
           Secure.zeroize(shared_secret)
         end
@@ -636,7 +662,7 @@ module Age
       def self.seal(recipient : Bytes, info : Bytes, aad : Bytes, plaintext : Bytes) : {Bytes, Bytes}
         shared_secret, enc = encap(recipient)
         begin
-          {enc, HPKE.key_schedule(suite_id, shared_secret, info).seal(aad, plaintext)}
+          {enc, HPKE.seal_once(suite_id, shared_secret, info, aad, plaintext)}
         ensure
           Secure.zeroize(shared_secret)
         end
@@ -648,7 +674,7 @@ module Age
       def self.open(enc : Bytes, key : PrivateKey, info : Bytes, aad : Bytes, ciphertext : Bytes) : Bytes
         shared_secret = decap(enc, key)
         begin
-          HPKE.key_schedule(suite_id, shared_secret, info).open(aad, ciphertext)
+          HPKE.open_once(suite_id, shared_secret, info, aad, ciphertext)
         ensure
           Secure.zeroize(shared_secret)
         end
@@ -657,7 +683,7 @@ module Age
       def self.open(enc : Bytes, seed : Bytes, info : Bytes, aad : Bytes, ciphertext : Bytes) : Bytes
         shared_secret = decap(enc, seed)
         begin
-          HPKE.key_schedule(suite_id, shared_secret, info).open(aad, ciphertext)
+          HPKE.open_once(suite_id, shared_secret, info, aad, ciphertext)
         ensure
           Secure.zeroize(shared_secret)
         end
@@ -867,7 +893,7 @@ module Age
       def self.seal(recipient : Bytes, info : Bytes, aad : Bytes, plaintext : Bytes) : {Bytes, Bytes}
         shared_secret, enc = encap(recipient)
         begin
-          {enc, HPKE.key_schedule(suite_id, shared_secret, info).seal(aad, plaintext)}
+          {enc, HPKE.seal_once(suite_id, shared_secret, info, aad, plaintext)}
         ensure
           Secure.zeroize(shared_secret)
         end
@@ -876,7 +902,7 @@ module Age
       def self.open(enc : Bytes, key : PrivateKey, info : Bytes, aad : Bytes, ciphertext : Bytes) : Bytes
         shared_secret = key.decap(enc)
         begin
-          HPKE.key_schedule(suite_id, shared_secret, info).open(aad, ciphertext)
+          HPKE.open_once(suite_id, shared_secret, info, aad, ciphertext)
         ensure
           Secure.zeroize(shared_secret)
         end
