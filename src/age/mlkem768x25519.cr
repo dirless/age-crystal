@@ -131,7 +131,7 @@ module Age
         # one.
         raise Error.new("mlkem768x25519 stanza must have two arguments") unless stanza.args.size == 1
 
-        enc = canonical_b64(stanza.args[0], "mlkem768x25519 stanza encapsulated key")
+        enc = Format.b64_decode(stanza.args[0])
         unless enc.size == MLKEM768X25519_ENC_SIZE
           raise Error.new("mlkem768x25519 stanza encapsulated key must be #{MLKEM768X25519_ENC_SIZE} bytes")
         end
@@ -152,14 +152,6 @@ module Age
 
     private def expanded_key : HPKE::XWingSuite::PrivateKey
       @expanded_key ||= HPKE::XWingSuite::PrivateKey.new(@seed)
-    end
-
-    # The age specification requires canonical (unpadded) base64 in stanza
-    # arguments. Format.b64_decode is more permissive, so re-encode to check.
-    private def canonical_b64(value : String, label : String) : Bytes
-      bytes = Format.b64_decode(value)
-      raise Error.new("#{label} is not canonical base64") unless Format.b64_encode(bytes) == value
-      bytes
     end
   end
 end

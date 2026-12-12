@@ -165,6 +165,95 @@ describe Age::Format do
     it "wraps Base64 errors in Age::Error" do
       assert_raises(Age::Error) { Age::Format.b64_decode("????") }
     end
+
+    it "round-trips every length from 0 to 5 bytes" do
+      (0..5).each do |size|
+        data = Bytes.new(size) { |i| (0xa5 + i * 17).to_u8! }
+        assert_equal data, Age::Format.b64_decode(Age::Format.b64_encode(data)), "size #{size}"
+      end
+    end
+
+    it "rejects padding" do
+      assert_raises(Age::Error) { Age::Format.b64_decode("AA==") }
+      assert_raises(Age::Error) { Age::Format.b64_decode("AAA=") }
+      assert_raises(Age::Error) { Age::Format.b64_decode("AAAA=") }
+    end
+
+    it "rejects non-zero unused trailing bits" do
+      assert_equal Bytes[0], Age::Format.b64_decode("AA")
+      assert_raises(Age::Error) { Age::Format.b64_decode("AB") }
+      assert_raises(Age::Error) { Age::Format.b64_decode("AP") }
+      assert_equal Bytes[0, 0], Age::Format.b64_decode("AAA")
+      assert_raises(Age::Error) { Age::Format.b64_decode("AAB") }
+      assert_raises(Age::Error) { Age::Format.b64_decode("AAD") }
+    end
+
+    it "rejects a length of one more than a multiple of four" do
+      assert_raises(Age::Error) { Age::Format.b64_decode("A") }
+      assert_raises(Age::Error) { Age::Format.b64_decode("AAAAA") }
+    end
+
+    it "rejects whitespace and non-alphabet characters" do
+      assert_raises(Age::Error) { Age::Format.b64_decode("AA AA") }
+      assert_raises(Age::Error) { Age::Format.b64_decode("AAAA\n") }
+      assert_raises(Age::Error) { Age::Format.b64_decode("AA\nAA") }
+      assert_raises(Age::Error) { Age::Format.b64_decode("AA-_") }
+    end
+  end
+
+  describe ".b64_decode_padded" do
+    it "accepts padded standard base64 for SSH key files" do
+      assert_equal Bytes[0], Age::Format.b64_decode_padded("AA==")
+      assert_equal Bytes[0, 0], Age::Format.b64_decode_padded("AAA=")
+    end
+  end
+
+  describe "non-canonical base64 in a real header" do
+    # A genuine one-recipient file, with the last base64 character of a line
+    # replaced by one that sets an unused trailing bit.
+    def flip_last_char(line : String) : String
+      alphabet = Age::Base64Codec::ALPHABET
+      index = alphabet.index(line[-1]) || raise "not base64"
+      line[0...-1] + alphabet[index ^ 1].to_s
+    end
+
+    # Magic, one stanza line, one body line and the footer, newline terminated.
+    def sealed_header : String
+      file = Age.encrypt("hello".to_slice, Age.keygen.public_key)
+      String.new(file).lines(chomp: false)[0, 4].join
+    end
+
+    it "rejects a flipped unused bit in the footer MAC" do
+      header = sealed_header
+      lines = header.lines(chomp: true)
+      lines[-1] = "--- " + flip_last_char(lines[-1][4..])
+      tampered = lines.join("\n") + "\n"
+      assert_raises_message(Age::Error, "non-canonical") { Age::Format.parse_header(tampered) }
+      assert_raises_message(Age::Error, "non-canonical") { Age::Format.read_header(IO::Memory.new(tampered)) }
+    end
+
+    it "rejects a padded footer MAC" do
+      lines = sealed_header.lines(chomp: true)
+      lines[-1] += "="
+      assert_raises(Age::Error) { Age::Format.parse_header(lines.join("\n") + "\n") }
+    end
+
+    it "rejects a flipped unused bit in a stanza body" do
+      lines = sealed_header.lines(chomp: true)
+      # Line 2 is the single body line: 32 bytes, so 43 characters.
+      lines[2] = flip_last_char(lines[2])
+      assert_raises_message(Age::Error, "non-canonical") { Age::Format.parse_header(lines.join("\n") + "\n") }
+    end
+
+    it "rejects a flipped unused bit in the X25519 stanza argument through decrypt" do
+      keypair = Age.keygen
+      file = String.new(Age.encrypt("hello".to_slice, keypair.public_key))
+      lines = file.split('\n', 3)
+      parts = lines[1].split(' ')
+      parts[2] = flip_last_char(parts[2])
+      lines[1] = parts.join(' ')
+      assert_raises(Age::Error) { Age.decrypt(lines.join("\n").to_slice, keypair) }
+    end
   end
 
   describe "MAC input reconstruction" do

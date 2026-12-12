@@ -59,7 +59,7 @@ end
 private def openssh_blob(pem : String) : Bytes
   tail = pem.split(SSH_BEGIN_MARKER)[1]? || raise "missing private key BEGIN marker"
   body = tail.split(SSH_END_MARKER)[0]? || raise "missing private key END marker"
-  Age::Format.b64_decode(body.gsub(Regex.new("\\s"), ""))
+  Age::Format.b64_decode_padded(body.gsub(Regex.new("\\s"), ""))
 end
 
 # Everything before the key count, plus the public and private key blobs.

@@ -173,9 +173,9 @@ module Age
         # the type name, so the parsed argument list after the type holds two.
         raise Error.new("p256tag stanza must have three arguments") unless stanza.args.size == 2
 
-        tag = canonical_b64(stanza.args[0], "p256tag stanza tag")
+        tag = Format.b64_decode(stanza.args[0])
         raise Error.new("p256tag stanza tag must be #{P256TAG_TAG_SIZE} bytes") unless tag.size == P256TAG_TAG_SIZE
-        enc = canonical_b64(stanza.args[1], "p256tag stanza encapsulated key")
+        enc = Format.b64_decode(stanza.args[1])
         raise Error.new("p256tag stanza encapsulated key must be #{P256TAG_ENC_SIZE} bytes") unless enc.size == P256TAG_ENC_SIZE
         unless stanza.body.size == FILE_KEY_SIZE + ChaCha20Poly1305::TAG_SIZE
           raise Error.new("p256tag stanza body must be #{FILE_KEY_SIZE + ChaCha20Poly1305::TAG_SIZE} bytes")
@@ -195,14 +195,6 @@ module Age
         end
       end
       nil
-    end
-
-    # The age specification requires canonical (unpadded) base64 in stanza
-    # arguments. Format.b64_decode is more permissive, so re-encode to check.
-    private def canonical_b64(value : String, label : String) : Bytes
-      bytes = Format.b64_decode(value)
-      raise Error.new("#{label} is not canonical base64") unless Format.b64_encode(bytes) == value
-      bytes
     end
   end
 end
