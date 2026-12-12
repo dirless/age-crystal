@@ -418,13 +418,18 @@ module Age
     # rejection returns a pseudorandom secret, and the HPKE AEAD in open then
     # fails with Age::Error.
     #
-    # Deliberate divergence: encap and decap reject an all-zero X25519 shared
+    # Low-order X25519 points: encap and decap reject an all-zero X25519 shared
     # secret (a low-order peer point) with Age::Error. The X-Wing draft
     # (draft-connolly-cfrg-xwing-kem) specifies no such check; it defines X25519
-    # as a bare function and relies on the combiner, so an implementation
-    # following the draft literally derives a secret from a low-order point
-    # where this raises. We keep the check because a low-order point makes the X25519
-    # half contribute nothing, and swallowing it would be a silent downgrade.
+    # as a bare function and relies on the combiner. The Go implementation age
+    # v1.4.0 uses does reject: filippo.io/hpke v0.4.0 pq.go calls
+    # crypto/ecdh's PrivateKey.ECDH in encap (line 196) and decap (line 333),
+    # and Go 1.27's crypto/ecdh/x25519.go (x25519Curve.ecdh, lines 82-89) returns
+    # "bad X25519 remote ECDH input: low order point" when the result is all
+    # zeros. So this shard matches Go and age; only an implementation that
+    # follows the draft text literally would derive a secret from a low-order
+    # point. Swallowing the check would also be a silent downgrade, because a
+    # low-order point makes the X25519 half contribute nothing.
     module XWingSuite
       KEM_ID  = 0x647A
       KDF_ID  = 0x0001

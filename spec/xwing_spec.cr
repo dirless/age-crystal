@@ -142,6 +142,8 @@ describe Age::HPKE::XWingSuite::PrivateKey do
 end
 
 # RFC 7748 low-order u-coordinates, as used in spec/x25519_spec.cr.
+# Go (hpke v0.4.0 via crypto/ecdh) rejects these in both encap and decap, so
+# rejecting them here matches age, not only this shard's policy.
 XWING_LOW_ORDER = [
   "00" * 32,
   "01" + "00" * 31,
