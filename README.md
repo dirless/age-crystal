@@ -241,7 +241,10 @@ Age.decrypt(input : IO, output : IO, passphrase : String) : Nil
 
 Decrypting with a `Keypair` skips deriving the public key, which is one X25519
 scalar multiplication per call. Cache the keypair when decrypting many envelopes
-with the same identity. Binary and armored ciphertext are both accepted, and stanzas
+with the same identity. A post-quantum `Keypair` also keeps its expanded
+ML-KEM-768 identity after the first decrypt (shared by copies of the keypair), so
+reuse one; decrypting with a bare post-quantum `SecretKey` re-expands the key every
+call. Binary and armored ciphertext are both accepted, and stanzas
 addressed to other recipients, or of types this shard does not implement, are skipped.
 
 ## Key types
