@@ -1,0 +1,26 @@
+name: ML-KEM million
+
+# The 1,000,000-test ML-KEM-768 accumulated hash from Go's crypto/mlkem
+# TestAccumulated. It takes about 18 minutes in a release build, far too long
+# for the nightly AGE_SLOW_TESTS run, so it has its own switch
+# (AGE_MLKEM_MILLION) and its own weekly schedule.
+on:
+  schedule:
+    # Sundays at 04:41 UTC, an arbitrary off-peak minute.
+    - cron: "41 4 * * 0"
+  workflow_dispatch:
+
+jobs:
+  million:
+    runs-on: ubuntu-latest
+    # About 19 minutes on a developer machine (18 of tests); hosted runners are slower, and
+    # the release build adds a few minutes. This leaves ample headroom.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
+        with:
+          crystal: latest
+      - run: shards install
+      - name: 1,000,000-test accumulated hash
+        run: AGE_MLKEM_MILLION=1 crystal spec --release spec/mlkem_cctv_spec.cr
