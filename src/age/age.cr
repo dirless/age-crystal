@@ -36,6 +36,20 @@ module Age
     )
   end
 
+  # Generates a post-quantum (mlkem768x25519, X-Wing) keypair: an `age1pq1...`
+  # public key and an `AGE-SECRET-KEY-PQ-1...` secret key. The result works with
+  # the same encrypt, decrypt and keypair_from_secret entry points as keygen.
+  # A post-quantum key cannot be mixed with classical recipients in one file.
+  def self.keygen_pq : Keypair
+    seed = Random::Secure.random_bytes(MLKEM768X25519_IDENTITY_SIZE)
+    begin
+      secret = SecretKey.new(Bech32.encode(MLKEM768X25519_IDENTITY_HRP, seed).upcase)
+    ensure
+      Secure.zeroize(seed)
+    end
+    Keypair.new(secret)
+  end
+
   # Reconstruct a full Keypair from an existing secret key string.
   # Use this when you need the corresponding public key without
   # generating a brand-new keypair (e.g. re-enrollment with an existing key).
@@ -55,7 +69,7 @@ module Age
   # Encrypts to several recipients at once. Every recipient gets its own stanza
   # wrapping the same file key, so any one of the matching identities decrypts.
   def self.encrypt(data : Bytes, recipients : Array(PublicKey), armor : Bool = false) : Bytes
-    encrypt(data, recipients.map { |recipient| X25519Recipient.new(recipient) }, armor: armor)
+    encrypt(data, recipients.map { |recipient| recipient_for(recipient) }, armor: armor)
   end
 
   def self.encrypt(data : String, recipients : Array(PublicKey), armor : Bool = false) : Bytes
@@ -109,7 +123,7 @@ module Age
   end
 
   def self.encrypt(input : IO, output : IO, recipients : Array(PublicKey), armor : Bool = false) : Nil
-    encrypt(input, output, recipients.map { |recipient| X25519Recipient.new(recipient) }, armor: armor)
+    encrypt(input, output, recipients.map { |recipient| recipient_for(recipient) }, armor: armor)
   end
 
   def self.encrypt(input : IO, output : IO, recipient : Recipient, armor : Bool = false) : Nil
@@ -137,13 +151,13 @@ module Age
   end
 
   def self.decrypt(ciphertext : Bytes, identity : SecretKey) : Bytes
-    decrypt(ciphertext, X25519Identity.new(identity))
+    decrypt(ciphertext, identity_for(identity))
   end
 
   # Same as decrypt(Bytes, SecretKey), but reuses the public key the caller
   # already has instead of deriving it, saving one X25519 scalar multiplication.
   def self.decrypt(ciphertext : Bytes, keypair : Keypair) : Bytes
-    decrypt(ciphertext, X25519Identity.new(keypair))
+    decrypt(ciphertext, identity_for(keypair))
   end
 
   # Decrypts with a passphrase (scrypt stanza).
@@ -173,11 +187,11 @@ module Age
   # the input, and nothing reaches output before the header MAC checks out.
   # Armored input is detected and decoded on the fly.
   def self.decrypt(input : IO, output : IO, identity : SecretKey) : Nil
-    decrypt(input, output, X25519Identity.new(identity))
+    decrypt(input, output, identity_for(identity))
   end
 
   def self.decrypt(input : IO, output : IO, keypair : Keypair) : Nil
-    decrypt(input, output, X25519Identity.new(keypair))
+    decrypt(input, output, identity_for(keypair))
   end
 
   def self.decrypt(input : IO, output : IO, passphrase : String) : Nil
@@ -196,6 +210,28 @@ module Age
       Stream.decrypt(file_key, input, output)
     ensure
       Secure.zeroize(file_key)
+    end
+  end
+
+  # Picks the recipient type from the key's HRP: age1pq1... is post-quantum,
+  # everything else is X25519 (and validated as such).
+  private def self.recipient_for(key : PublicKey) : Recipient
+    if key.value.starts_with?("age1pq1")
+      MLKEM768X25519Recipient.new(key)
+    else
+      X25519Recipient.new(key)
+    end
+  end
+
+  private def self.identity_for(key : SecretKey) : Identity
+    key.post_quantum? ? MLKEM768X25519Identity.new(key.value) : X25519Identity.new(key)
+  end
+
+  private def self.identity_for(keypair : Keypair) : Identity
+    if keypair.secret_key.post_quantum?
+      MLKEM768X25519Identity.new(keypair.secret_key.value)
+    else
+      X25519Identity.new(keypair)
     end
   end
 

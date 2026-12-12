@@ -186,6 +186,15 @@ other implementations.
 
 Returns a fresh `Age::Keypair` with a random X25519 keypair.
 
+### `Age.keygen_pq`
+
+Returns a fresh `Age::Keypair` holding a post-quantum (mlkem768x25519, X-Wing) key:
+an `age1pq1...` public key and an `AGE-SECRET-KEY-PQ-1...` secret key. It works with
+the same entry points as `keygen` (`encrypt`, `decrypt`, `decrypt_string`,
+`keypair_from_secret`, `SecretKey#public_key`), dispatching on the key prefix. A file
+cannot be encrypted to a post-quantum key and a classical key at once; `Age.encrypt`
+raises `Age::Error`. The public key is 1959 characters long.
+
 ### `Age.keypair_from_secret`
 
 ```crystal
@@ -230,8 +239,8 @@ addressed to other recipients, or of types this shard does not implement, are sk
 ## Key types
 
 - `Age::PublicKey`: wraps `age1...` strings
-- `Age::SecretKey`: wraps `AGE-SECRET-KEY-1...` strings; `#public_key` derives the matching public key
-- `Age::Keypair`  : holds both, returned by `Age.keygen`
+- `Age::SecretKey`: wraps `AGE-SECRET-KEY-1...` (or post-quantum `AGE-SECRET-KEY-PQ-1...`) strings; `#public_key` derives the matching public key
+- `Age::Keypair`  : holds both, returned by `Age.keygen` and `Age.keygen_pq`
 - `Age::X25519Recipient`, `Age::ScryptRecipient`, `Age::SSH::Recipient`, `Age::Plugin::Recipient`, `Age::P256TagRecipient`, `Age::MLKEM768X25519Recipient`, `Age::StanzaRecipient`: recipients for the multi-recipient API
 - `Age::X25519Identity`, `Age::ScryptIdentity`, `Age::SSH::Identity`, `Age::Plugin::Identity`, `Age::P256TagIdentity`, `Age::MLKEM768X25519Identity`: identities for the generic `decrypt` overloads
 - `Age::Armor`: `encode` / `detect` / `Reader` / `Writer` for the ASCII armor form
