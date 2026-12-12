@@ -19,7 +19,7 @@ jobs:
       - run: crystal run lib/ameba/bin/ameba.cr
       - name: Type check with warnings as errors
         run: |
-          for entry in spec/*.cr bench/*.cr; do
+          for entry in spec/*.cr spec/support/ct/*.cr bench/*.cr; do
             crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings "$entry" -o /dev/null
           done
 
@@ -35,6 +35,27 @@ jobs:
           crystal: ${{ matrix.crystal }}
       - run: shards install
       - run: crystal spec
+
+  # Constant-time check, ctgrind style: secret inputs are marked undefined to
+  # Valgrind memcheck, so a branch or memory index on them fails the run.
+  # The --leaky run is a positive control and must fail, otherwise a broken
+  # client request would make the real check pass vacuously.
+  constant-time:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
+        with:
+          crystal: latest
+      - run: sudo apt-get update && sudo apt-get install -y valgrind libc6-dbg
+      - run: crystal build --release -o "$RUNNER_TEMP/mlkem-ct" spec/support/ct/mlkem_ct.cr
+      - name: Positive control (must report a leak)
+        run: |
+          if valgrind --error-exitcode=1 --suppressions=spec/support/ct/valgrind.supp "$RUNNER_TEMP/mlkem-ct" --leaky; then
+            echo "Valgrind did not flag the deliberate leak"; exit 1
+          fi
+      - name: ML-KEM-768 keygen, encaps, decaps
+        run: valgrind --error-exitcode=1 --suppressions=spec/support/ct/valgrind.supp "$RUNNER_TEMP/mlkem-ct"
 
   # Runs the live-CLI specs against a real age release that supports
   # mlkem768x25519 (age1pq) and the p256tagv2 / mlkem768p256tagv2 tagged types,

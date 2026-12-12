@@ -1,6 +1,20 @@
 require "./support/minitest_helper"
 
 describe Age::ConstantTime do
+  describe ".eq_mask" do
+    it "is 0xFF for equal slices, including empty ones" do
+      assert_equal 0xFF_u8, Age::ConstantTime.eq_mask(Bytes[1_u8, 2_u8], Bytes[1_u8, 2_u8])
+      assert_equal 0xFF_u8, Age::ConstantTime.eq_mask(Bytes.empty, Bytes.empty)
+    end
+
+    it "is 0x00 for a length mismatch and for any single differing byte value" do
+      assert_equal 0x00_u8, Age::ConstantTime.eq_mask(Bytes[1_u8], Bytes[1_u8, 2_u8])
+      256.times do |v|
+        assert_equal(v == 0x5A ? 0xFF_u8 : 0x00_u8, Age::ConstantTime.eq_mask(Bytes[v.to_u8], Bytes[0x5A_u8]))
+      end
+    end
+  end
+
   describe ".eq" do
     it "accepts equal slices" do
       assert Age::ConstantTime.eq(Bytes[1_u8, 2_u8, 3_u8], Bytes[1_u8, 2_u8, 3_u8])

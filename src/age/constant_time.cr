@@ -14,10 +14,20 @@ module Age
   # secret, and comparing them first keeps the loop bounds equal.
   module ConstantTime
     def self.eq(a : Bytes, b : Bytes) : Bool
-      return false unless a.size == b.size
+      eq_mask(a, b) != 0_u8
+    end
+
+    # Like `eq`, but returns 0xFF when the slices are equal and 0x00 when they
+    # differ, computed arithmetically so the result can select between two
+    # values without a branch. This is the only comparison loop; `eq` is built
+    # on it.
+    def self.eq_mask(a : Bytes, b : Bytes) : UInt8
+      return 0_u8 unless a.size == b.size
       diff = 0_u8
       a.size.times { |i| diff |= a[i] ^ b[i] }
-      diff == 0
+      # diff == 0 wraps (diff - 1) to 0xFFFFFFFF, whose bits 8..15 are set;
+      # any other diff in 1..255 leaves them clear.
+      ((diff.to_u32 &- 1_u32) >> 8).to_u8!
     end
   end
 end
