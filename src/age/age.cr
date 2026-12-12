@@ -229,12 +229,10 @@ module Age
     key.post_quantum? ? MLKEM768X25519Identity.new(key.value) : X25519Identity.new(key)
   end
 
+  # Post-quantum keypairs reuse one cached identity (see Keypair#identity);
+  # a bare SecretKey has nowhere to keep one, so hold a Keypair to amortise.
   private def self.identity_for(keypair : Keypair) : Identity
-    if keypair.secret_key.post_quantum?
-      MLKEM768X25519Identity.new(keypair.secret_key.value)
-    else
-      X25519Identity.new(keypair)
-    end
+    keypair.identity
   end
 
   private def self.encrypt_unarmored(input : IO, output : IO, recipients : Enumerable(Recipient)) : Nil

@@ -77,6 +77,51 @@ describe Age do
       refute keypair.secret_key.inspect.includes?(keypair.secret_key.value[-20..])
     end
 
+    it "decrypts repeatedly with one keypair and its copies" do
+      keypair = Age.keygen_pq
+      copy = keypair
+      rebuilt = Age::Keypair.new(keypair.public_key, keypair.secret_key)
+      sealed = Age.encrypt("again", keypair.public_key)
+      3.times { assert_equal "again", Age.decrypt_string(sealed, keypair) }
+      assert_equal "again", Age.decrypt_string(sealed, copy)
+      assert_equal "again", Age.decrypt_string(sealed, rebuilt)
+      assert_equal "again", Age.decrypt_string(sealed, keypair.secret_key)
+      sink = IO::Memory.new
+      Age.decrypt(IO::Memory.new(sealed), sink, keypair)
+      assert_equal "again", sink.to_s
+    end
+
+    it "shares one cached identity between copies of a keypair" do
+      keypair = Age.keygen_pq
+      copy = keypair
+      assert keypair.identity.same?(keypair.identity)
+      assert keypair.identity.same?(copy.identity)
+      refute keypair.identity.same?(Age::Keypair.new(keypair.secret_key).identity)
+    end
+
+    it "builds a keypair from a post-quantum secret key and decrypts" do
+      original = Age.keygen_pq
+      pair = Age::Keypair.new(original.secret_key)
+      assert_equal original.public_key.value, pair.public_key.value
+      assert_equal "pq", Age.decrypt_string(Age.encrypt("pq", original.public_key), pair)
+    end
+
+    it "compares keypairs by their keys, not by the cache" do
+      keypair = Age.keygen_pq
+      other = Age::Keypair.new(keypair.public_key, keypair.secret_key)
+      keypair.identity
+      assert_equal keypair, other
+      assert_equal keypair.hash, other.hash
+      refute_equal keypair, Age.keygen_pq
+    end
+
+    it "still redacts a keypair whose identity has been cached" do
+      keypair = Age.keygen_pq
+      keypair.identity
+      refute keypair.inspect.includes?(keypair.secret_key.value[-20..])
+      refute keypair.to_s.includes?(keypair.secret_key.value[-20..])
+    end
+
     it "refuses to mix a post-quantum key with a classical one" do
       pq = Age.keygen_pq.public_key
       classical = Age.keygen.public_key
@@ -334,6 +379,17 @@ describe "key handling" do
   it "exposes the public key of a secret key" do
     keypair = Age.keygen
     assert_equal keypair.public_key.value, keypair.secret_key.public_key.value
+  end
+
+  it "keeps X25519 keypairs value-equal and decryptable" do
+    keypair = Age.keygen
+    same = Age::Keypair.new(keypair.public_key, keypair.secret_key)
+    assert_equal keypair, same
+    assert_equal keypair.hash, same.hash
+    refute_equal keypair, Age.keygen
+    sealed = Age.encrypt("x", keypair.public_key)
+    2.times { assert_equal "x", Age.decrypt_string(sealed, keypair) }
+    assert_instance_of Age::X25519Identity, keypair.identity
   end
 
   it "builds a keypair from a secret key alone" do

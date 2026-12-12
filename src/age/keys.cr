@@ -57,17 +57,70 @@ module Age
     end
   end
 
+  # Holds the post-quantum identity a Keypair builds on first use. It is a
+  # class so that every by-value copy of the (struct) Keypair shares one
+  # expansion of the X-Wing seed. A Mutex makes the get-or-create atomic, so
+  # two fibers or threads never build two identities and never see a partial
+  # one. Never printed: Keypair#inspect and #to_s do not touch it.
+  private class IdentityCache
+    def initialize(@identity : MLKEM768X25519Identity? = nil)
+      @mutex = Mutex.new
+    end
+
+    def fetch(secret : SecretKey) : MLKEM768X25519Identity
+      @mutex.synchronize do
+        @identity ||= MLKEM768X25519Identity.new(secret.value)
+      end
+    end
+  end
+
   struct Keypair
     getter public_key : PublicKey
     getter secret_key : SecretKey
 
+    # Only post-quantum keypairs carry a cache (X25519 needs none), so the
+    # X25519 path allocates nothing extra.
+    @cache : IdentityCache?
+
     def initialize(@public_key : PublicKey, @secret_key : SecretKey)
+      @cache = @secret_key.post_quantum? ? IdentityCache.new : nil
     end
 
     # Builds the pair from a secret key, deriving the public key once here so
-    # that callers holding a Keypair never derive it again.
+    # that callers holding a Keypair never derive it again. For a post-quantum
+    # key the identity built to derive the public key is kept, so the seed is
+    # expanded once for the keypair's whole life.
     def initialize(@secret_key : SecretKey)
-      @public_key = @secret_key.public_key
+      if @secret_key.post_quantum?
+        identity = MLKEM768X25519Identity.new(@secret_key.value)
+        @public_key = identity.public_key
+        @cache = IdentityCache.new(identity)
+      else
+        @public_key = @secret_key.public_key
+        @cache = nil
+      end
+    end
+
+    # The identity to decrypt with. For a post-quantum keypair it is created
+    # once and shared by every copy of this Keypair, so repeated decrypts do
+    # not rerun ML-KEM-768 key generation. For X25519 it is a cheap new
+    # identity over the stored public key.
+    def identity : Identity
+      if cache = @cache
+        cache.fetch(@secret_key)
+      else
+        X25519Identity.new(self)
+      end
+    end
+
+    # Compares the keys only; the identity cache is not part of the value.
+    def ==(other : Keypair) : Bool
+      @public_key == other.public_key && @secret_key == other.secret_key
+    end
+
+    def hash(hasher)
+      hasher = @public_key.hash(hasher)
+      @secret_key.hash(hasher)
     end
 
     def to_s(io : IO)
