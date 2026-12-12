@@ -406,6 +406,21 @@ module Age
     #
     # Nsecret = 32, Nenc = 1120, Npk = 1216, Nsk = 32, and the KEM shares the
     # HPKE key schedule with HKDF-SHA256 and ChaCha20Poly1305.
+    #
+    # Error contract: every entry point raises only Age::Error on hostile
+    # input (wrong sizes, an unreduced ML-KEM coefficient, a low-order X25519
+    # point, an AEAD failure in open). Nothing else escapes. A forged or garbage
+    # ML-KEM ciphertext is the one case that does NOT raise: FIPS 203 implicit
+    # rejection returns a pseudorandom secret, and the HPKE AEAD in open then
+    # fails with Age::Error.
+    #
+    # Deliberate divergence: encap and decap reject an all-zero X25519 shared
+    # secret (a low-order peer point) with Age::Error. The X-Wing draft
+    # (draft-connolly-cfrg-xwing-kem) specifies no such check; it defines X25519
+    # as a bare function and relies on the combiner, so an implementation
+    # following the draft literally derives a secret from a low-order point
+    # where this raises. We keep the check because a low-order point makes the X25519
+    # half contribute nothing, and swallowing it would be a silent downgrade.
     module XWingSuite
       KEM_ID  = 0x647A
       KDF_ID  = 0x0001
@@ -465,6 +480,12 @@ module Age
         end
 
         # Decap: the shared secret for a 1120-byte encapsulated key.
+        #
+        # Raises Age::Error when the key has been wiped, enc is not 1120 bytes,
+        # or enc's X25519 half is a low-order point (all-zero shared secret,
+        # deliberate, see the module note). A garbage ML-KEM half does not
+        # raise (FIPS 203 implicit rejection): the result is a pseudorandom
+        # secret that differs from the sender's.
         def decap(enc : Bytes) : Bytes
           raise Error.new("MLKEM768-X25519 private key has been wiped") if @wiped
           unless enc.size == NENC
@@ -506,6 +527,9 @@ module Age
 
       # DeriveKeyPair / PrivateKeyToPublicKey: the 1216-byte encapsulation key
       # for a 32-byte seed.
+      #
+      # Raises Age::Error if the seed is not exactly 32 bytes. Any 32-byte
+      # seed is valid, so nothing else can fail.
       def self.public_key(seed : Bytes) : Bytes
         key = PrivateKey.new(seed)
         begin
@@ -518,6 +542,14 @@ module Age
       # Encap: {shared secret, enc}. Both the X25519 ephemeral key and the
       # ML-KEM-768 message can be supplied for deterministic tests; the plain
       # two-argument form draws them from the CSPRNG.
+      #
+      # Raises Age::Error when: the recipient is not 1216 bytes; ephemeral_private
+      # is given and is not 32 bytes; mlkem_message is given and is not 32 bytes;
+      # the ML-KEM half of the recipient has an unreduced coefficient (FIPS 203
+      # section 7.2 modulus check); or the recipient's X25519 half is a low-order
+      # point, giving an all-zero shared secret (deliberate, see the module
+      # note). A non-canonical X25519 u (high bit set, or >= p) is not an error:
+      # the ladder reduces it, as RFC 7748 requires. No other exception escapes.
       def self.encap(
         recipient : Bytes,
         ephemeral_private : Bytes? = nil,
@@ -527,23 +559,38 @@ module Age
           raise Error.new("MLKEM768-X25519 encapsulation key must be #{NPK} bytes")
         end
 
+        # Check caller-supplied sizes before any work: X25519 would otherwise
+        # raise IndexError on a short scalar.
+        if ephemeral_private && ephemeral_private.size != 32
+          raise Error.new("MLKEM768-X25519 ephemeral private key must be 32 bytes")
+        end
+        if mlkem_message && mlkem_message.size != MLKEM768::MESSAGE_SIZE
+          raise Error.new("MLKEM768-X25519 ML-KEM message must be #{MLKEM768::MESSAGE_SIZE} bytes")
+        end
+
         mlkem_public = recipient[0, MLKEM_PUBLIC_KEY_SIZE]
         x25519_public = recipient[MLKEM_PUBLIC_KEY_SIZE, 32]
 
         x25519_ephemeral = ephemeral_private || Random::Secure.random_bytes(32)
-        ciphertext_x25519 = X25519.public_from_private(x25519_ephemeral)
-        shared_x25519 = X25519.shared_secret(x25519_ephemeral, x25519_public)
-        ciphertext_mlkem, shared_mlkem = if message = mlkem_message
-                                           MLKEM768.encapsulate(mlkem_public, message)
-                                         else
-                                           MLKEM768.encapsulate(mlkem_public)
-                                         end
         begin
-          shared_secret = combiner(shared_mlkem, shared_x25519, ciphertext_x25519, x25519_public)
-          {shared_secret, HPKE.concat(ciphertext_mlkem, ciphertext_x25519)}
+          ciphertext_x25519 = X25519.public_from_private(x25519_ephemeral)
+          shared_x25519 = X25519.shared_secret(x25519_ephemeral, x25519_public)
+          begin
+            ciphertext_mlkem, shared_mlkem = if message = mlkem_message
+                                               MLKEM768.encapsulate(mlkem_public, message)
+                                             else
+                                               MLKEM768.encapsulate(mlkem_public)
+                                             end
+            begin
+              shared_secret = combiner(shared_mlkem, shared_x25519, ciphertext_x25519, x25519_public)
+              {shared_secret, HPKE.concat(ciphertext_mlkem, ciphertext_x25519)}
+            ensure
+              Secure.zeroize(shared_mlkem)
+            end
+          ensure
+            Secure.zeroize(shared_x25519)
+          end
         ensure
-          Secure.zeroize(shared_mlkem)
-          Secure.zeroize(shared_x25519)
           # Only wipe the ephemeral key when this call drew it: an explicitly
           # supplied one belongs to the caller.
           Secure.zeroize(x25519_ephemeral) if ephemeral_private.nil?
@@ -551,12 +598,18 @@ module Age
       end
 
       # Decap: the shared secret for an encapsulated key and an expanded key.
+      # See PrivateKey#decap for the error contract.
       def self.decap(enc : Bytes, key : PrivateKey) : Bytes
         key.decap(enc)
       end
 
       # Decap from a 32-byte seed: expands it, decapsulates, wipes. Prefer a
       # reused PrivateKey when decapsulating more than once.
+      #
+      # Raises Age::Error when the seed is not 32 bytes, enc is not 1120 bytes,
+      # or enc's X25519 half is a low-order point (all-zero shared secret,
+      # deliberate, see the module note). A random or forged ML-KEM half does
+      # not raise: implicit rejection returns a pseudorandom 32-byte secret.
       def self.decap(enc : Bytes, seed : Bytes) : Bytes
         unless enc.size == NENC
           raise Error.new("MLKEM768-X25519 encapsulated key must be #{NENC} bytes")
@@ -569,7 +622,8 @@ module Age
         end
       end
 
-      # SealBase (RFC 9180 section 6.1) for this ciphersuite.
+      # SealBase (RFC 9180 section 6.1) for this ciphersuite. Raises Age::Error
+      # for every case encap does, and for a non-empty aad.
       def self.seal(recipient : Bytes, info : Bytes, aad : Bytes, plaintext : Bytes) : {Bytes, Bytes}
         shared_secret, enc = encap(recipient)
         begin
@@ -579,7 +633,9 @@ module Age
         end
       end
 
-      # OpenBase (RFC 9180 section 6.1) for this ciphersuite.
+      # OpenBase (RFC 9180 section 6.1) for this ciphersuite. Raises Age::Error
+      # for every case decap does; a garbage ML-KEM half passes decap by implicit
+      # rejection and then fails here as an AEAD authentication Age::Error.
       def self.open(enc : Bytes, key : PrivateKey, info : Bytes, aad : Bytes, ciphertext : Bytes) : Bytes
         shared_secret = decap(enc, key)
         begin

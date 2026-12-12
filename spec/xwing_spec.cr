@@ -140,3 +140,122 @@ describe Age::HPKE::XWingSuite::PrivateKey do
     end
   end
 end
+
+# RFC 7748 low-order u-coordinates, as used in spec/x25519_spec.cr.
+XWING_LOW_ORDER = [
+  "00" * 32,
+  "01" + "00" * 31,
+  "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+  "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+]
+
+XWING_SEED      = Bytes.new(32) { |i| (i * 7 + 1).to_u8 }
+XWING_RECIPIENT = Age::HPKE::XWingSuite.public_key(XWING_SEED)
+XWING_VALID_ENC = Age::HPKE::XWingSuite.encap(XWING_RECIPIENT)[1]
+
+describe "X-Wing hostile input" do
+  it "rejects seeds of size 0, short and long in public_key, decap and PrivateKey" do
+    [0, 1, 31, 33, 64].each do |size|
+      assert_raises(Age::Error) { Age::HPKE::XWingSuite.public_key(Bytes.new(size)) }
+      assert_raises(Age::Error) { Age::HPKE::XWingSuite.decap(XWING_VALID_ENC, Bytes.new(size)) }
+      assert_raises(Age::Error) { Age::HPKE::XWingSuite::PrivateKey.new(Bytes.new(size)) }
+    end
+  end
+
+  it "rejects recipients of size 0, short and long in encap" do
+    [0, 1, 1215, 1217, 2432].each do |size|
+      assert_raises(Age::Error) { Age::HPKE::XWingSuite.encap(Bytes.new(size)) }
+    end
+  end
+
+  it "rejects enc of size 0, short and long in decap and open" do
+    key = Age::HPKE::XWingSuite::PrivateKey.new(XWING_SEED)
+    [0, 1, 1119, 1121, 2240].each do |size|
+      assert_raises(Age::Error) { Age::HPKE::XWingSuite.decap(Bytes.new(size), XWING_SEED) }
+      assert_raises(Age::Error) { Age::HPKE::XWingSuite.decap(Bytes.new(size), key) }
+      assert_raises(Age::Error) { Age::HPKE::XWingSuite.open(Bytes.new(size), XWING_SEED, Bytes.empty, Bytes.empty, Bytes.new(32)) }
+    end
+  end
+
+  it "rejects an ephemeral_private or mlkem_message of the wrong size in encap" do
+    [0, 1, 31, 33].each do |size|
+      assert_raises(Age::Error) { Age::HPKE::XWingSuite.encap(XWING_RECIPIENT, Bytes.new(size), nil) }
+      assert_raises(Age::Error) { Age::HPKE::XWingSuite.encap(XWING_RECIPIENT, nil, Bytes.new(size)) }
+    end
+  end
+
+  it "rejects an ML-KEM encapsulation key with an unreduced coefficient" do
+    bad = XWING_RECIPIENT.dup
+    # The first 12-bit coefficient 0xFFF (4095) is >= q = 3329.
+    bad[0] = 0xFF_u8
+    bad[1] = (bad[1] | 0x0F_u8)
+    assert_raises(Age::Error) { Age::HPKE::XWingSuite.encap(bad) }
+  end
+
+  it "rejects a XWING_RECIPIENT whose X25519 half is a low-order point" do
+    XWING_LOW_ORDER.each do |hex|
+      bad = XWING_RECIPIENT.dup
+      hex.hexbytes.copy_to(bad + 1184)
+      assert_raises(Age::Error) { Age::HPKE::XWingSuite.encap(bad) }
+    end
+  end
+
+  it "rejects an enc whose X25519 half is a low-order point" do
+    XWING_LOW_ORDER.each do |hex|
+      bad = XWING_VALID_ENC.dup
+      hex.hexbytes.copy_to(bad + 1088)
+      assert_raises(Age::Error) { Age::HPKE::XWingSuite.decap(bad, XWING_SEED) }
+      assert_raises(Age::Error) { Age::HPKE::XWingSuite.open(bad, XWING_SEED, Bytes.empty, Bytes.empty, Bytes.new(32)) }
+    end
+  end
+
+  it "does not raise on a garbage ML-KEM half, and returns a different 32-byte secret" do
+    real, enc = Age::HPKE::XWingSuite.encap(XWING_RECIPIENT)
+    bad = enc.dup
+    Random.new(7).random_bytes(1088).copy_to(bad)
+    secret = Age::HPKE::XWingSuite.decap(bad, XWING_SEED)
+    assert_equal 32, secret.size
+    refute_equal real.hexstring, secret.hexstring
+    # open then fails by AEAD authentication, as an Age::Error.
+    assert_raises(Age::Error) { Age::HPKE::XWingSuite.open(bad, XWING_SEED, Bytes.empty, Bytes.empty, Bytes.new(32)) }
+  end
+
+  it "accepts a non-canonical X25519 u (high bit set, or >= p) without raising" do
+    bad = XWING_VALID_ENC.dup
+    bad[1119] |= 0x80_u8
+    assert_equal 32, Age::HPKE::XWingSuite.decap(bad, XWING_SEED).size
+    ge_p = Bytes.new(32) { 0xFF_u8 }
+    ge_p[0] = 0xFF_u8
+    ge_p[31] = 0x7F_u8
+    bad2 = XWING_VALID_ENC.dup
+    ge_p.copy_to(bad2 + 1088)
+    assert_equal 32, Age::HPKE::XWingSuite.decap(bad2, XWING_SEED).size
+  end
+
+  it "lets only Age::Error escape on seeded random input" do
+    rng = Random.new(20240601)
+    key = Age::HPKE::XWingSuite::PrivateKey.new(XWING_SEED)
+    sizes = [0, 1, 31, 32, 33, 1119, 1120, 1121, 1215, 1216, 1217]
+    200.times do
+      size = rng.rand < 0.5 ? sizes[rng.rand(sizes.size)] : rng.rand(1300)
+      data = rng.random_bytes(size)
+      # Bias half of the 1120/1216-byte inputs toward a valid prefix so the
+      # inner parsers run.
+      if size == 1216 && rng.rand < 0.5
+        XWING_RECIPIENT.copy_to(data)
+        rng.random_bytes(32).copy_to(data + 1184)
+      end
+      if size == 1120 && rng.rand < 0.5
+        XWING_VALID_ENC[0, 1088].copy_to(data)
+      end
+      [-> { Age::HPKE::XWingSuite.encap(data) }, -> { Age::HPKE::XWingSuite.encap(XWING_RECIPIENT, data, nil) },
+       -> { Age::HPKE::XWingSuite.encap(XWING_RECIPIENT, nil, data) }, -> { Age::HPKE::XWingSuite.decap(data, key) },
+       -> { Age::HPKE::XWingSuite.decap(data, data) }, -> { Age::HPKE::XWingSuite.open(data, key, data, Bytes.empty, data) },
+       -> { Age::HPKE::XWingSuite.open(XWING_VALID_ENC, key, Bytes.empty, Bytes.empty, data) },
+       -> { Age::HPKE::XWingSuite.public_key(data) }].each do |call|
+        call.call
+      rescue Age::Error
+      end
+    end
+  end
+end
