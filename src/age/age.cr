@@ -19,6 +19,8 @@ require "./mlkem"
 require "./p256"
 require "./hpke"
 require "./p256tag"
+require "./p256tagv2"
+require "./mlkem768p256tagv2"
 require "./mlkem768x25519"
 
 module Age

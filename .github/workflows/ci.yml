@@ -37,10 +37,10 @@ jobs:
       - run: crystal spec
 
   # Runs the live-CLI specs against a real age release that supports
-  # mlkem768x25519 (age1pq), so they cannot silently skip. AGE_REQUIRE_CLI turns
-  # a missing or too-old CLI into a failure. p256tag_spec is left out on purpose:
-  # age v1.4.0 writes the p256tagv2 stanza, which this shard does not implement
-  # yet, so its live test would only skip.
+  # mlkem768x25519 (age1pq) and the p256tagv2 / mlkem768p256tagv2 tagged types,
+  # so they cannot silently skip. AGE_REQUIRE_CLI turns a missing or too-old CLI
+  # into a failure. p256tag_spec is left out on purpose: its live test needs a CLI
+  # that writes the legacy v1 p256tag stanza (age v1.3.x), and v1.4.0 does not.
   interop:
     runs-on: ubuntu-latest
     env:
@@ -68,4 +68,4 @@ jobs:
       - name: Live CLI interop specs
         env:
           AGE_REQUIRE_CLI: "1"
-        run: crystal spec spec/interop_spec.cr spec/armor_spec.cr spec/integration_spec.cr spec/ssh_spec.cr spec/mlkem768x25519_spec.cr
+        run: crystal spec spec/interop_spec.cr spec/armor_spec.cr spec/integration_spec.cr spec/ssh_spec.cr spec/mlkem768x25519_spec.cr spec/p256tagv2_spec.cr spec/mlkem768p256tagv2_spec.cr

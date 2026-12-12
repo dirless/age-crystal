@@ -167,18 +167,26 @@ such a mix.
 
 ### P-256 hardware keys
 
-`p256tag` wraps the file key to a P-256 recipient with HPKE, tagged so a hardware
-token can tell whether a stanza is addressed to it before asking for user presence:
+`p256tagv2` wraps the file key to a P-256 recipient (`age1tag1...`) with HPKE, tagged so a
+hardware token can tell whether a stanza is addressed to it before asking for user
+presence. It is the stanza age v1.4.0 writes; the legacy `p256tag` stanza is no longer
+produced, but the identity still reads it:
 
 ```crystal
-recipient = Age::P256TagRecipient.new("age1tag1...")
+recipient = Age::P256TagV2Recipient.new("age1tag1...")
 sealed = Age.encrypt("hello", recipient)
 ```
 
+`mlkem768p256tagv2` (`age1tagpq1...`) is the post-quantum hybrid of the same idea
+(ML-KEM-768 plus P-256), and like `mlkem768x25519` it cannot be mixed with classical
+recipients: `Age::MLKEM768P256TagV2Recipient`.
+
 The age spec defines only the recipient side of the tagged types, leaving identities
-to plugins. `Age::P256TagIdentity` (`AGE-SECRET-KEY-TAG-1...`) is this shard's own
-encoding, useful for testing and for software-held keys, but it is not portable to
-other implementations.
+to plugins. `Age::P256TagV2Identity` (`AGE-SECRET-KEY-TAG-1...`, a P-256 scalar) and
+`Age::MLKEM768P256TagV2Identity` (`AGE-SECRET-KEY-TAGPQ-1...`, a 32-byte seed) are this
+shard's own encodings, useful for testing and for software-held keys, but they are not
+portable to other implementations. The older `Age::P256TagRecipient` and
+`Age::P256TagIdentity` keep the v1 stanza and are only useful for old files.
 
 ## API
 
@@ -241,8 +249,8 @@ addressed to other recipients, or of types this shard does not implement, are sk
 - `Age::PublicKey`: wraps `age1...` strings
 - `Age::SecretKey`: wraps `AGE-SECRET-KEY-1...` (or post-quantum `AGE-SECRET-KEY-PQ-1...`) strings; `#public_key` derives the matching public key
 - `Age::Keypair`  : holds both, returned by `Age.keygen` and `Age.keygen_pq`
-- `Age::X25519Recipient`, `Age::ScryptRecipient`, `Age::SSH::Recipient`, `Age::Plugin::Recipient`, `Age::P256TagRecipient`, `Age::MLKEM768X25519Recipient`, `Age::StanzaRecipient`: recipients for the multi-recipient API
-- `Age::X25519Identity`, `Age::ScryptIdentity`, `Age::SSH::Identity`, `Age::Plugin::Identity`, `Age::P256TagIdentity`, `Age::MLKEM768X25519Identity`: identities for the generic `decrypt` overloads
+- `Age::X25519Recipient`, `Age::ScryptRecipient`, `Age::SSH::Recipient`, `Age::Plugin::Recipient`, `Age::P256TagRecipient`, `Age::P256TagV2Recipient`, `Age::MLKEM768X25519Recipient`, `Age::MLKEM768P256TagV2Recipient`, `Age::StanzaRecipient`: recipients for the multi-recipient API
+- `Age::X25519Identity`, `Age::ScryptIdentity`, `Age::SSH::Identity`, `Age::Plugin::Identity`, `Age::P256TagIdentity`, `Age::P256TagV2Identity`, `Age::MLKEM768X25519Identity`, `Age::MLKEM768P256TagV2Identity`: identities for the generic `decrypt` overloads
 - `Age::Armor`: `encode` / `detect` / `Reader` / `Writer` for the ASCII armor form
 
 The two key structs validate their prefix on construction and their length, HRP and
@@ -288,9 +296,11 @@ because memory use does not follow the payload size.
   finished stanzas through `Age::StanzaRecipient`.
 - SSH private keys have to be unencrypted (`openssh-key-v1` with `cipher "none"`).
   Passphrase-protected keys need bcrypt_pbkdf, which is not implemented, and raise `Age::Error`.
-- `p256tag` and `mlkem768x25519` are implemented as the published v1.1.0 spec defines
-  them. Upstream Go main now writes `p256tagv2` / `mlkem768p256tagv2` stanzas with a
-  different tag, and `mlkem768p256tag` (the hybrid tagged type) is not implemented.
+- `mlkem768x25519`, `p256tagv2` and `mlkem768p256tagv2` are implemented as the age spec and
+  age v1.4.0 define them. The legacy `p256tag` and `mlkem768p256tag` stanzas are accepted
+  when decrypting (`P256TagV2Identity`, `MLKEM768P256TagV2Identity`) and never written by
+  the v2 recipient classes. `Age.encrypt` with a `PublicKey` dispatches only `age1...` and
+  `age1pq1...`; construct the tagged recipient classes directly.
 - HPKE is limited to empty associated data, which is all the age spec uses; a non-empty
   AAD raises `Age::Error` rather than producing a wrong tag.
 - Plugin identities that ask the user for a passphrase or a confirmation cannot be driven:

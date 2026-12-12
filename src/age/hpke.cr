@@ -9,6 +9,10 @@
 #     kem_id 0x647a (draft-ietf-hpke-pq-03 section 4), kdf_id 0x0001,
 #     aead_id 0x0003, Nsecret = 32, Nenc = 1120, Npk = 1216, Nsk = 32
 #
+#   MLKEM768-P256 + HKDF-SHA256 + ChaCha20Poly1305
+#     kem_id 0x0050 (draft-ietf-hpke-pq-03, filippo.io/hpke v0.4.0), kdf_id
+#     0x0001, aead_id 0x0003, Nsecret = 32, Nenc = 1153, Npk = 1249, Nsk = 32
+#
 # Everything is built on the shard's own primitives: Age::P256 for the DH group,
 # Age::MLKEM768 and Age::X25519 for the hybrid KEM, Age::HMAC / Age::SHA256 for
 # HKDF-SHA256, and Age::ChaCha20Poly1305 for the AEAD.
@@ -663,6 +667,224 @@ module Age
           offset += part.size
         end
         XWING_LABEL.to_slice.copy_to(buffer + offset)
+        begin
+          SHA3::SHA3256.digest(buffer)
+        ensure
+          Secure.zeroize(buffer)
+        end
+      end
+    end
+
+    # ==================== MLKEM768-P256 ====================
+
+    # MLKEM768-P256, draft-ietf-hpke-pq-03 section 4, following filippo.io/hpke
+    # v0.4.0 (the implementation age v1.4.0 uses for mlkem768p256tagv2):
+    #
+    #   sk  = 32-byte seed
+    #   SHAKE256(sk) stream: d || z (64 bytes) for ML-KEM-768, then 32-byte
+    #     P-256 scalar candidates, taking the first one in [1, n - 1]
+    #   pk  = ML-KEM-768.ek || P-256 uncompressed point     (1184 + 65 = 1249)
+    #   ct  = ML-KEM-768.ct || P-256 uncompressed ephemeral  (1088 + 65 = 1153)
+    #   ss  = SHA3-256(ss_M || ss_T || ct_T || pk_T || "MLKEM768-P256")
+    #
+    # where ss_T is the 32-byte x coordinate of the P-256 ECDH product and
+    # pk_T / ct_T are the 65-byte uncompressed encodings. There is no DHKEM
+    # extract-and-expand step: the combiner output is the KEM shared secret.
+    #
+    # Error contract as for XWingSuite: only Age::Error escapes on hostile
+    # input. A garbage ML-KEM half passes decap by implicit rejection and then
+    # fails the HPKE AEAD in open.
+    module MLKEM768P256Suite
+      KEM_ID  = 0x0050
+      KDF_ID  = 0x0001
+      AEAD_ID = 0x0003
+
+      NSECRET =   32
+      NENC    = 1153
+      NPK     = 1249
+      NSK     =   32
+
+      MLKEM_PUBLIC_KEY_SIZE = MLKEM768::PUBLIC_KEY_SIZE
+      MLKEM_CIPHERTEXT_SIZE = MLKEM768::CIPHERTEXT_SIZE
+      POINT_SIZE            = 65
+
+      # More than enough: each candidate is out of range with probability
+      # about 2^-32.
+      MAX_SCALAR_CANDIDATES = 16
+
+      LABEL = "MLKEM768-P256"
+
+      def self.suite_id : Bytes
+        HPKE.hpke_suite_id(KEM_ID, KDF_ID, AEAD_ID)
+      end
+
+      # An expanded MLKEM768-P256 decapsulation key. Building one from the
+      # 32-byte seed runs ML-KEM-768 key generation once; keep it for repeated
+      # decapsulations. It owns its secret buffers: call #wipe when done.
+      class PrivateKey
+        @decapsulation_key : Bytes
+        @p256_private : Bytes
+        @p256_public : Bytes
+        @public_key : Bytes
+        @wiped = false
+
+        def initialize(seed : Bytes)
+          unless seed.size == NSK
+            raise Error.new("MLKEM768-P256 seed must be #{NSK} bytes")
+          end
+          stream = SHA3::SHAKE256::Context.new
+          stream.update(seed)
+          mlkem_seed = stream.squeeze(MLKEM768::SEED_SIZE)
+          scalar = Bytes.new(0)
+          point = Bytes.new(0)
+          MAX_SCALAR_CANDIDATES.times do
+            candidate = stream.squeeze(32)
+            begin
+              point = Age::P256.uncompressed_from_private(candidate)
+              scalar = candidate
+              break
+            rescue Error
+              # Out of range: the next 32 bytes of the stream are the next candidate.
+              Secure.zeroize(candidate)
+            end
+          end
+          if scalar.empty?
+            Secure.zeroize(mlkem_seed)
+            raise Error.new("MLKEM768-P256 seed expansion found no valid P-256 scalar")
+          end
+          @p256_private = scalar
+          @p256_public = point
+          begin
+            encapsulation_key, @decapsulation_key = MLKEM768.generate(mlkem_seed)
+            @public_key = HPKE.concat(encapsulation_key, @p256_public)
+          ensure
+            Secure.zeroize(mlkem_seed)
+          end
+        end
+
+        # The 1249-byte encapsulation key (a copy).
+        def public_key : Bytes
+          @public_key.dup
+        end
+
+        # Decap: the shared secret for a 1153-byte encapsulated key. Raises
+        # Age::Error when the key is wiped, enc has the wrong size, or enc's
+        # P-256 half is not a valid curve point.
+        def decap(enc : Bytes) : Bytes
+          raise Error.new("MLKEM768-P256 private key has been wiped") if @wiped
+          unless enc.size == NENC
+            raise Error.new("MLKEM768-P256 encapsulated key must be #{NENC} bytes")
+          end
+
+          ciphertext_mlkem = enc[0, MLKEM_CIPHERTEXT_SIZE]
+          ciphertext_p256 = enc[MLKEM_CIPHERTEXT_SIZE, POINT_SIZE]
+          # Validates the point (SEC 1 uncompressed, on the curve).
+          Age::P256.decompress(ciphertext_p256)
+
+          shared_mlkem = MLKEM768.decapsulate(@decapsulation_key, ciphertext_mlkem)
+          begin
+            shared_p256 = Age::P256.shared_secret(@p256_private, ciphertext_p256)
+            begin
+              MLKEM768P256Suite.combiner(shared_mlkem, shared_p256, ciphertext_p256, @p256_public)
+            ensure
+              Secure.zeroize(shared_p256)
+            end
+          ensure
+            Secure.zeroize(shared_mlkem)
+          end
+        end
+
+        def wipe : Nil
+          @wiped = true
+          Secure.zeroize(@decapsulation_key)
+          Secure.zeroize(@p256_private)
+        end
+
+        def inspect(io : IO) : Nil
+          io << "#<" << self.class.name << " (secret hidden)>"
+        end
+
+        def to_s(io : IO) : Nil
+          inspect(io)
+        end
+      end
+
+      # The 1249-byte encapsulation key for a 32-byte seed.
+      def self.public_key(seed : Bytes) : Bytes
+        key = PrivateKey.new(seed)
+        begin
+          key.public_key
+        ensure
+          key.wipe
+        end
+      end
+
+      # Validate a 1249-byte recipient encoding: the ML-KEM-768 modulus check
+      # and the P-256 point check, as filippo.io/hpke's NewPublicKey does.
+      # Raises Age::Error.
+      def self.check_public_key(recipient : Bytes) : Nil
+        unless recipient.size == NPK
+          raise Error.new("MLKEM768-P256 encapsulation key must be #{NPK} bytes")
+        end
+        MLKEM768.check_encapsulation_key(recipient[0, MLKEM_PUBLIC_KEY_SIZE])
+        unless recipient[MLKEM_PUBLIC_KEY_SIZE] == 0x04_u8
+          raise Error.new("MLKEM768-P256 recipient P-256 point must be uncompressed")
+        end
+        Age::P256.decompress(recipient[MLKEM_PUBLIC_KEY_SIZE, POINT_SIZE])
+      end
+
+      # Encap: {shared secret, enc}. Raises Age::Error for a recipient that
+      # check_public_key rejects.
+      def self.encap(recipient : Bytes) : {Bytes, Bytes}
+        check_public_key(recipient)
+        mlkem_public = recipient[0, MLKEM_PUBLIC_KEY_SIZE]
+        p256_public = recipient[MLKEM_PUBLIC_KEY_SIZE, POINT_SIZE]
+
+        ephemeral_private, ciphertext_p256 = Age::P256.generate_keypair_uncompressed
+        begin
+          shared_p256 = Age::P256.shared_secret(ephemeral_private, p256_public)
+          begin
+            ciphertext_mlkem, shared_mlkem = MLKEM768.encapsulate(mlkem_public)
+            begin
+              shared_secret = combiner(shared_mlkem, shared_p256, ciphertext_p256, p256_public)
+              {shared_secret, HPKE.concat(ciphertext_mlkem, ciphertext_p256)}
+            ensure
+              Secure.zeroize(shared_mlkem)
+            end
+          ensure
+            Secure.zeroize(shared_p256)
+          end
+        ensure
+          Secure.zeroize(ephemeral_private)
+        end
+      end
+
+      def self.seal(recipient : Bytes, info : Bytes, aad : Bytes, plaintext : Bytes) : {Bytes, Bytes}
+        shared_secret, enc = encap(recipient)
+        begin
+          {enc, HPKE.key_schedule(suite_id, shared_secret, info).seal(aad, plaintext)}
+        ensure
+          Secure.zeroize(shared_secret)
+        end
+      end
+
+      def self.open(enc : Bytes, key : PrivateKey, info : Bytes, aad : Bytes, ciphertext : Bytes) : Bytes
+        shared_secret = key.decap(enc)
+        begin
+          HPKE.key_schedule(suite_id, shared_secret, info).open(aad, ciphertext)
+        ensure
+          Secure.zeroize(shared_secret)
+        end
+      end
+
+      # SHA3-256(ss_M || ss_T || ct_T || pk_T || "MLKEM768-P256").
+      protected def self.combiner(shared_mlkem : Bytes, shared_p256 : Bytes, ciphertext_p256 : Bytes, p256_public : Bytes) : Bytes
+        buffer = Bytes.new(shared_mlkem.size + shared_p256.size + ciphertext_p256.size + p256_public.size + LABEL.bytesize)
+        offset = 0
+        [shared_mlkem, shared_p256, ciphertext_p256, p256_public, LABEL.to_slice].each do |part|
+          part.copy_to(buffer + offset)
+          offset += part.size
+        end
         begin
           SHA3::SHA3256.digest(buffer)
         ensure
