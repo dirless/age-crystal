@@ -45,6 +45,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       AGE_VERSION: v1.4.0
+      # Provenance and bump procedure (Sigsum proof check): AGENTS.md, "Pinned age release provenance".
       AGE_SHA256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

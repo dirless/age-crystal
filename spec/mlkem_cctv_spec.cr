@@ -136,4 +136,10 @@ describe "ML-KEM-768 accumulated vectors (Go, final FIPS 203)" do
     skip "set AGE_SLOW_TESTS=1" unless ENV["AGE_SLOW_TESTS"]?
     assert_equal "8a518cc63da366322a8e7a818c7a0d63483cb3528d34a4cf42f35d5ad73f22fc", mlkem_accumulated(10_000)
   end
+  # About 18 minutes in a release build, so it has its own switch instead of
+  # AGE_SLOW_TESTS. .github/workflows/mlkem-million.yml runs it weekly.
+  it "matches the 1,000,000-test hash" do
+    skip "set AGE_MLKEM_MILLION=1" unless ENV["AGE_MLKEM_MILLION"]?
+    assert_equal "424bf8f0e8ae99b78d788a6e2e8e9cdaf9773fc0c08a6f433507cb559edfd0f0", mlkem_accumulated(1_000_000)
+  end
 end
