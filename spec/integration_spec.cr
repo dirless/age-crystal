@@ -41,7 +41,7 @@ describe "public API integration" do
     end
 
     it "decrypts armored output the age CLI writes" do
-      skip "age CLI not installed" unless Process.find_executable("age")
+      skip_cli "age CLI not installed" unless Process.find_executable("age")
       keypair = Age.keygen
       plaintext = "cli armored interop\n"
 
@@ -52,7 +52,7 @@ describe "public API integration" do
     end
 
     it "writes armor the age CLI decrypts" do
-      skip "age CLI not installed" unless Process.find_executable("age")
+      skip_cli "age CLI not installed" unless Process.find_executable("age")
       keypair = Age.keygen
       plaintext = "armor written here\n"
 
@@ -137,7 +137,7 @@ describe "public API integration" do
     end
 
     it "encrypts to an ssh recipient next to a native one" do
-      skip "ssh-keygen not installed" unless Process.find_executable("ssh-keygen")
+      skip_cli "ssh-keygen not installed" unless Process.find_executable("ssh-keygen")
       dir = File.join(Dir.tempdir, "age-api-ssh-#{Random::Secure.hex(8)}")
       Dir.mkdir(dir)
       begin

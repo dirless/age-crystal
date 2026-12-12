@@ -260,14 +260,14 @@ end
 describe "mlkem768x25519 age CLI interop" do
   it "writes a stanza the age CLI can decrypt" do
     cli = mlkem_cli
-    skip "age CLI not installed" unless cli
+    skip_cli "age CLI not installed" unless cli
 
     identity_string = Age::Bech32.encode(
       Age::MLKEM768X25519_IDENTITY_HRP, Random::Secure.random_bytes(32)).upcase
     identity = Age::MLKEM768X25519Identity.new(identity_string)
     recipient = Age::MLKEM768X25519Recipient.new(identity.public_key)
     unless mlkem_cli_supports?(recipient.public_key.value)
-      skip "age CLI does not support mlkem768x25519 recipients"
+      skip_cli "age CLI does not support mlkem768x25519 recipients"
     end
 
     plaintext = Random::Secure.random_bytes(1_000)
@@ -285,11 +285,11 @@ describe "mlkem768x25519 age CLI interop" do
 
   it "decrypts a stanza the age CLI writes" do
     cli = mlkem_cli
-    skip "age CLI not installed" unless cli
+    skip_cli "age CLI not installed" unless cli
 
     identity, recipient = mlkem_keypair
     unless mlkem_cli_supports?(recipient.public_key.value)
-      skip "age CLI does not support mlkem768x25519 recipients"
+      skip_cli "age CLI does not support mlkem768x25519 recipients"
     end
 
     plaintext = Random::Secure.random_bytes(777)

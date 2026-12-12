@@ -317,7 +317,7 @@ describe Age::Armor do
 
   describe "age CLI interop" do
     it "decodes armored output from the age CLI" do
-      skip "age CLI not installed" unless ARMOR_AGE_CLI
+      skip_cli "age CLI not installed" unless ARMOR_AGE_CLI
       keypair = Age.keygen
       plaintext = Random::Secure.random_bytes(50_000)
 
@@ -329,7 +329,7 @@ describe Age::Armor do
     end
 
     it "writes armor the age CLI decrypts" do
-      skip "age CLI not installed" unless ARMOR_AGE_CLI
+      skip_cli "age CLI not installed" unless ARMOR_AGE_CLI
       keypair = Age.keygen
       plaintext = Random::Secure.random_bytes(70_000)
 
@@ -345,7 +345,7 @@ describe Age::Armor do
     end
 
     it "matches the age CLI armor structure" do
-      skip "age CLI not installed" unless ARMOR_AGE_CLI
+      skip_cli "age CLI not installed" unless ARMOR_AGE_CLI
       keypair = Age.keygen
       plaintext = Random::Secure.random_bytes(1000)
 

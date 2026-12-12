@@ -35,3 +35,37 @@ jobs:
           crystal: ${{ matrix.crystal }}
       - run: shards install
       - run: crystal spec
+
+  # Runs the live-CLI specs against a real age release that supports
+  # mlkem768x25519 (age1pq), so they cannot silently skip. AGE_REQUIRE_CLI turns
+  # a missing or too-old CLI into a failure. p256tag_spec is left out on purpose:
+  # age v1.4.0 writes the p256tagv2 stanza, which this shard does not implement
+  # yet, so its live test would only skip.
+  interop:
+    runs-on: ubuntu-latest
+    env:
+      AGE_VERSION: v1.4.0
+      AGE_SHA256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
+        with:
+          crystal: latest
+      - name: Install age
+        run: |
+          asset="age-${AGE_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$asset" "https://github.com/FiloSottile/age/releases/download/${AGE_VERSION}/${asset}"
+          echo "${AGE_SHA256}  $RUNNER_TEMP/$asset" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/age-bin"
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/age-bin"
+          echo "$RUNNER_TEMP/age-bin/age" >> "$GITHUB_PATH"
+      - name: Check tools
+        run: |
+          age --version
+          age-keygen -pq | grep -q AGE-SECRET-KEY-PQ-1
+          command -v ssh-keygen
+      - run: shards install
+      - name: Live CLI interop specs
+        env:
+          AGE_REQUIRE_CLI: "1"
+        run: crystal spec spec/interop_spec.cr spec/armor_spec.cr spec/integration_spec.cr spec/ssh_spec.cr spec/mlkem768x25519_spec.cr
