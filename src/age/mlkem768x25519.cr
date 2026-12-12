@@ -98,14 +98,16 @@ module Age
 
   # The matching identity: AGE-SECRET-KEY-PQ-1... over the 32-byte X-Wing seed.
   class MLKEM768X25519Identity < Identity
-    # Deriving the recipient runs a whole ML-KEM-768 key generation plus an
-    # X25519 base multiplication, and unwrapping never needs it, so it is only
-    # computed for a caller that actually asks for the public key.
+    # Expanding the seed runs a whole ML-KEM-768 key generation, so it is done
+    # lazily, once, and shared by every unwrap and by #public_key. An identity
+    # that is only constructed (for example to be parsed and discarded) pays
+    # nothing.
     getter public_key : PublicKey do
-      PublicKey.new(Bech32.encode(MLKEM768X25519_RECIPIENT_HRP, HPKE::XWingSuite.public_key(@seed)))
+      PublicKey.new(Bech32.encode(MLKEM768X25519_RECIPIENT_HRP, expanded_key.public_key))
     end
 
     @seed : Bytes
+    @expanded_key : HPKE::XWingSuite::PrivateKey?
 
     def initialize(identity : String)
       hrp, bytes = Bech32.decode(identity, nil)
@@ -138,7 +140,7 @@ module Age
         end
 
         begin
-          return HPKE::XWingSuite.open(enc, @seed, MLKEM768X25519_INFO.to_slice, Bytes.new(0), stanza.body)
+          return HPKE::XWingSuite.open(enc, expanded_key, MLKEM768X25519_INFO.to_slice, Bytes.new(0), stanza.body)
         rescue Error
           # Wrong recipient, or a ciphertext this key cannot decapsulate: a
           # later stanza may still be ours.
@@ -146,6 +148,10 @@ module Age
         end
       end
       nil
+    end
+
+    private def expanded_key : HPKE::XWingSuite::PrivateKey
+      @expanded_key ||= HPKE::XWingSuite::PrivateKey.new(@seed)
     end
 
     # The age specification requires canonical (unpadded) base64 in stanza

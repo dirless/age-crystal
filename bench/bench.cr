@@ -79,6 +79,12 @@ armored_large = Age.encrypt(large, keypair.public_key, armor: true)
 timings["encrypt 1 MiB armored"] = measure("encrypt 1 MiB armored", 5) { Age.encrypt(large, keypair.public_key, armor: true) }
 timings["decrypt 1 MiB armored"] = measure("decrypt 1 MiB armored", 5) { Age.decrypt(armored_large, keypair) }
 
+xwing_seed = Random::Secure.random_bytes(32)
+xwing_key = Age::HPKE::XWingSuite::PrivateKey.new(xwing_seed)
+_xwing_secret, xwing_enc = Age::HPKE::XWingSuite.encap(xwing_key.public_key)
+timings["X-Wing decap (seed)"] = measure("X-Wing decap (seed)", 5) { Age::HPKE::XWingSuite.decap(xwing_enc, xwing_seed) }
+timings["X-Wing decap (PrivateKey)"] = measure("X-Wing decap (PrivateKey)", 5) { Age::HPKE::XWingSuite.decap(xwing_enc, xwing_key) }
+
 timings["ChaCha20-Poly1305"] = measure("ChaCha20-Poly1305 1 MiB", 5) { Age::ChaCha20Poly1305.encrypt(key32, nonce12, large) }
 timings["SHA-256"] = measure("SHA-256 1 MiB", 5) { Age::SHA256.digest(large) }
 timings["HMAC-SHA-256"] = measure("HMAC-SHA-256 1 MiB", 5) { Age::HMAC.digest(key32, large) }
