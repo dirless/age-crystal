@@ -58,4 +58,85 @@ describe "X-Wing known-answer vectors" do
       assert_equal vector[:ss], Age::HPKE::XWingSuite.decap(vector[:ct].hexbytes, vector[:sk].hexbytes).hexstring
     end
   end
+
+  it "decapsulates with a reusable PrivateKey to the published shared secret" do
+    XWING_VECTORS.each do |vector|
+      key = Age::HPKE::XWingSuite::PrivateKey.new(vector[:sk].hexbytes)
+      begin
+        assert_equal vector[:ss], Age::HPKE::XWingSuite.decap(vector[:ct].hexbytes, key).hexstring
+        assert_equal vector[:pk], key.public_key.hexstring
+      ensure
+        key.wipe
+      end
+    end
+  end
+end
+
+describe Age::HPKE::XWingSuite::PrivateKey do
+  it "matches the seed overloads and survives reuse across decaps" do
+    seed = Random::Secure.random_bytes(32)
+    recipient = Age::HPKE::XWingSuite.public_key(seed)
+    key = Age::HPKE::XWingSuite::PrivateKey.new(seed)
+    assert_equal recipient.hexstring, key.public_key.hexstring
+    3.times do
+      secret, enc = Age::HPKE::XWingSuite.encap(recipient)
+      assert_equal secret.hexstring, Age::HPKE::XWingSuite.decap(enc, key).hexstring
+      assert_equal secret.hexstring, Age::HPKE::XWingSuite.decap(enc, seed).hexstring
+    end
+  end
+
+  it "opens an HPKE ciphertext with the expanded key" do
+    seed = Random::Secure.random_bytes(32)
+    key = Age::HPKE::XWingSuite::PrivateKey.new(seed)
+    info = "info".to_slice
+    plaintext = Random::Secure.random_bytes(16)
+    enc, ciphertext = Age::HPKE::XWingSuite.seal(key.public_key, info, Bytes.new(0), plaintext)
+    assert_equal plaintext.hexstring, Age::HPKE::XWingSuite.open(enc, key, info, Bytes.new(0), ciphertext).hexstring
+  end
+
+  it "rejects a seed of the wrong size" do
+    assert_raises(Age::Error) { Age::HPKE::XWingSuite::PrivateKey.new(Bytes.new(31)) }
+    assert_raises(Age::Error) { Age::HPKE::XWingSuite::PrivateKey.new(Bytes.new(33)) }
+  end
+
+  it "rejects an encapsulated key of the wrong size" do
+    key = Age::HPKE::XWingSuite::PrivateKey.new(Random::Secure.random_bytes(32))
+    assert_raises(Age::Error) { Age::HPKE::XWingSuite.decap(Bytes.new(1119), key) }
+  end
+
+  it "does not keep the caller's seed buffer" do
+    seed = Random::Secure.random_bytes(32)
+    expected = Age::HPKE::XWingSuite.public_key(seed)
+    key = Age::HPKE::XWingSuite::PrivateKey.new(seed)
+    seed.fill(0_u8)
+    assert_equal expected.hexstring, key.public_key.hexstring
+    secret, enc = Age::HPKE::XWingSuite.encap(expected)
+    assert_equal secret.hexstring, Age::HPKE::XWingSuite.decap(enc, key).hexstring
+  end
+
+  it "returns a copy of the public key" do
+    key = Age::HPKE::XWingSuite::PrivateKey.new(Random::Secure.random_bytes(32))
+    first = key.public_key
+    first.fill(0_u8)
+    refute_equal first.hexstring, key.public_key.hexstring
+  end
+
+  it "wipes its secrets, twice without error, and refuses to decapsulate afterwards" do
+    seed = Random::Secure.random_bytes(32)
+    recipient = Age::HPKE::XWingSuite.public_key(seed)
+    key = Age::HPKE::XWingSuite::PrivateKey.new(seed)
+    _secret, enc = Age::HPKE::XWingSuite.encap(recipient)
+    key.wipe
+    key.wipe
+    assert_raises(Age::Error) { Age::HPKE::XWingSuite.decap(enc, key) }
+  end
+
+  it "does not print secrets in inspect or to_s" do
+    seed = Random::Secure.random_bytes(32)
+    key = Age::HPKE::XWingSuite::PrivateKey.new(seed)
+    [key.inspect, key.to_s].each do |text|
+      refute text.includes?(seed.hexstring)
+      refute text.includes?(key.public_key.hexstring[0, 32])
+    end
+  end
 end

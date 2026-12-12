@@ -430,31 +430,88 @@ module Age
         HPKE.kem_suite_id(KEM_ID)
       end
 
-      # Expand the 32-byte X-Wing seed into the ML-KEM-768 seed and the X25519
-      # private key, per X-Wing NewKeyFromSeed.
-      private def self.expand_seed(seed : Bytes) : {Bytes, Bytes}
-        unless seed.size == NSK
-          raise Error.new("MLKEM768-X25519 seed must be #{NSK} bytes")
+      # An expanded X-Wing decapsulation key. Building one from the 32-byte seed
+      # runs ML-KEM-768 key generation (matrix sampling and NTTs) exactly once,
+      # so a caller that decapsulates many times keeps one of these instead of
+      # paying that cost per call. It owns its secret buffers (copies, never the
+      # caller's seed): call #wipe when done. #wipe is idempotent.
+      class PrivateKey
+        @decapsulation_key : Bytes
+        @x25519_private : Bytes
+        @x25519_public : Bytes
+        @public_key : Bytes
+        @wiped = false
+
+        def initialize(seed : Bytes)
+          unless seed.size == NSK
+            raise Error.new("MLKEM768-X25519 seed must be #{NSK} bytes")
+          end
+          expanded = SHA3::SHAKE256.digest(seed, 96)
+          mlkem_seed = expanded[0, 64].dup
+          @x25519_private = expanded[64, 32].dup
+          begin
+            encapsulation_key, @decapsulation_key = MLKEM768.generate(mlkem_seed)
+            @x25519_public = X25519.public_from_private(@x25519_private)
+            @public_key = HPKE.concat(encapsulation_key, @x25519_public)
+          ensure
+            Secure.zeroize(expanded)
+            Secure.zeroize(mlkem_seed)
+          end
         end
-        expanded = SHA3::SHAKE256.digest(seed, 96)
-        begin
-          {expanded[0, 64].dup, expanded[64, 32].dup}
-        ensure
-          Secure.zeroize(expanded)
+
+        # The 1216-byte encapsulation key (a copy; the caller may keep or mutate it).
+        def public_key : Bytes
+          @public_key.dup
+        end
+
+        # Decap: the shared secret for a 1120-byte encapsulated key.
+        def decap(enc : Bytes) : Bytes
+          raise Error.new("MLKEM768-X25519 private key has been wiped") if @wiped
+          unless enc.size == NENC
+            raise Error.new("MLKEM768-X25519 encapsulated key must be #{NENC} bytes")
+          end
+
+          ciphertext_mlkem = enc[0, MLKEM_CIPHERTEXT_SIZE]
+          ciphertext_x25519 = enc[MLKEM_CIPHERTEXT_SIZE, 32]
+
+          shared_mlkem = MLKEM768.decapsulate(@decapsulation_key, ciphertext_mlkem)
+          begin
+            shared_x25519 = X25519.shared_secret(@x25519_private, ciphertext_x25519)
+            begin
+              XWingSuite.combiner(shared_mlkem, shared_x25519, ciphertext_x25519, @x25519_public)
+            ensure
+              Secure.zeroize(shared_x25519)
+            end
+          ensure
+            Secure.zeroize(shared_mlkem)
+          end
+        end
+
+        # Overwrite the secret buffers. Safe to call more than once; #decap
+        # raises Age::Error afterwards instead of deriving from zeroed material.
+        def wipe : Nil
+          @wiped = true
+          Secure.zeroize(@decapsulation_key)
+          Secure.zeroize(@x25519_private)
+        end
+
+        def inspect(io : IO) : Nil
+          io << "#<" << self.class.name << " (secret hidden)>"
+        end
+
+        def to_s(io : IO) : Nil
+          inspect(io)
         end
       end
 
       # DeriveKeyPair / PrivateKeyToPublicKey: the 1216-byte encapsulation key
       # for a 32-byte seed.
       def self.public_key(seed : Bytes) : Bytes
-        mlkem_seed, x25519_private = expand_seed(seed)
+        key = PrivateKey.new(seed)
         begin
-          encapsulation_key, decapsulation_key = MLKEM768.generate(mlkem_seed)
-          Secure.zeroize(decapsulation_key)
-          HPKE.concat(encapsulation_key, X25519.public_from_private(x25519_private))
+          key.public_key
         ensure
-          Secure.zeroize(mlkem_seed)
-          Secure.zeroize(x25519_private)
+          key.wipe
         end
       end
 
@@ -493,36 +550,22 @@ module Age
         end
       end
 
-      # Decap: the shared secret for an encapsulated key and a 32-byte seed.
+      # Decap: the shared secret for an encapsulated key and an expanded key.
+      def self.decap(enc : Bytes, key : PrivateKey) : Bytes
+        key.decap(enc)
+      end
+
+      # Decap from a 32-byte seed: expands it, decapsulates, wipes. Prefer a
+      # reused PrivateKey when decapsulating more than once.
       def self.decap(enc : Bytes, seed : Bytes) : Bytes
         unless enc.size == NENC
           raise Error.new("MLKEM768-X25519 encapsulated key must be #{NENC} bytes")
         end
-
-        ciphertext_mlkem = enc[0, MLKEM_CIPHERTEXT_SIZE]
-        ciphertext_x25519 = enc[MLKEM_CIPHERTEXT_SIZE, 32]
-
-        mlkem_seed, x25519_private = expand_seed(seed)
+        key = PrivateKey.new(seed)
         begin
-          # The X25519 public key of the recipient is part of the combiner
-          # transcript, so it is recomputed from the seed here.
-          x25519_public = X25519.public_from_private(x25519_private)
-          decapsulation_key = MLKEM768.generate(mlkem_seed)[1]
-          shared_mlkem = MLKEM768.decapsulate(decapsulation_key, ciphertext_mlkem)
-          begin
-            shared_x25519 = X25519.shared_secret(x25519_private, ciphertext_x25519)
-            begin
-              combiner(shared_mlkem, shared_x25519, ciphertext_x25519, x25519_public)
-            ensure
-              Secure.zeroize(shared_x25519)
-            end
-          ensure
-            Secure.zeroize(shared_mlkem)
-            Secure.zeroize(decapsulation_key)
-          end
+          key.decap(enc)
         ensure
-          Secure.zeroize(mlkem_seed)
-          Secure.zeroize(x25519_private)
+          key.wipe
         end
       end
 
@@ -537,6 +580,15 @@ module Age
       end
 
       # OpenBase (RFC 9180 section 6.1) for this ciphersuite.
+      def self.open(enc : Bytes, key : PrivateKey, info : Bytes, aad : Bytes, ciphertext : Bytes) : Bytes
+        shared_secret = decap(enc, key)
+        begin
+          HPKE.key_schedule(suite_id, shared_secret, info).open(aad, ciphertext)
+        ensure
+          Secure.zeroize(shared_secret)
+        end
+      end
+
       def self.open(enc : Bytes, seed : Bytes, info : Bytes, aad : Bytes, ciphertext : Bytes) : Bytes
         shared_secret = decap(enc, seed)
         begin
@@ -547,7 +599,7 @@ module Age
       end
 
       # X-Wing combiner: SHA3-256(ss_M || ss_X || ct_X || pk_X || label).
-      private def self.combiner(shared_mlkem : Bytes, shared_x25519 : Bytes, ciphertext_x25519 : Bytes, x25519_public : Bytes) : Bytes
+      protected def self.combiner(shared_mlkem : Bytes, shared_x25519 : Bytes, ciphertext_x25519 : Bytes, x25519_public : Bytes) : Bytes
         buffer = Bytes.new(shared_mlkem.size + shared_x25519.size + ciphertext_x25519.size + x25519_public.size + XWING_LABEL.size)
         offset = 0
         [shared_mlkem, shared_x25519, ciphertext_x25519, x25519_public].each do |part|
