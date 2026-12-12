@@ -213,7 +213,20 @@ module Age
       String.new(buffer[0, width])
     end
 
+    # Strict decoder for the age format: unpadded standard base64 in canonical
+    # form, matching Go's base64.RawStdEncoding.Strict(). Stdlib decoding alone
+    # would accept padding, embedded whitespace and non-zero unused trailing
+    # bits, so the result is re-encoded and compared with the input.
     def self.b64_decode(s : String) : Bytes
+      bytes = b64_decode_padded(s)
+      raise Age::Error.new("Invalid base64: non-canonical encoding") unless b64_encode(bytes) == s
+      bytes
+    end
+
+    # Lenient decoder for SSH key files (authorized_keys lines and OpenSSH
+    # private key PEM bodies), which use padded standard base64. Not for age
+    # headers or stanzas: use b64_decode there.
+    def self.b64_decode_padded(s : String) : Bytes
       Base64.decode(s)
     rescue e : Base64::Error
       raise Age::Error.new("Invalid base64: #{e.message}")

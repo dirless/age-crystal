@@ -90,9 +90,9 @@ module Age
 
       if fields[0] == ED25519_TYPE || fields[0] == RSA_TYPE
         raise Error.new("Invalid SSH public key: missing key body") if fields.size < 2
-        wire = Format.b64_decode(fields[1])
+        wire = Format.b64_decode_padded(fields[1])
       else
-        wire = Format.b64_decode(fields[0])
+        wire = Format.b64_decode_padded(fields[0])
       end
 
       type = wire_type(wire)
@@ -270,7 +270,7 @@ module Age
       end
       raise Error.new("Invalid SSH private key: empty body") if compact.empty?
 
-      Format.b64_decode(compact)
+      Format.b64_decode_padded(compact)
     end
 
     # Walks the container: magic, cipher, KDF, KDF options, key count, public
