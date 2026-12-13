@@ -617,16 +617,25 @@ module Age
 
     # ==================== scalar handling ====================
 
-    private def self.scalar_in_range?(scalar : Bytes) : Bool
+    # True when *scalar* is 32 big-endian bytes encoding a value in [1, n - 1].
+    #
+    # Branch free over the value: a borrow chain computes `scalar - n` across
+    # all four limbs (the final borrow is set exactly when scalar < n) and the
+    # limbs are ORed for the non-zero test. Only the size, which is public,
+    # returns early; callers branch once on the combined result, so the only
+    # thing that depends on the scalar is whether it is valid.
+    def self.scalar_in_range?(scalar : Bytes) : Bool
       return false unless scalar.size == 32
       limbs = limbs_from_bytes(scalar)
-      nonzero = (limbs[0] | limbs[1] | limbs[2] | limbs[3]) != 0
-      less = false
+      borrow = 0_u64
       4.times do |i|
-        equal = limbs[i] == N[i]
-        less = equal ? less : limbs[i] < N[i]
+        a = limbs[i]
+        b = N[i]
+        diff = a &- b &- borrow
+        borrow = ((~a & b) | ((~a | b) & diff)) >> 63
       end
-      nonzero && less
+      nonzero = ((limbs[0] | limbs[1] | limbs[2] | limbs[3]) != 0_u64)
+      (nonzero.to_unsafe.to_u64! & borrow) == 1_u64
     end
 
     private def self.check_scalar(scalar : Bytes) : Nil

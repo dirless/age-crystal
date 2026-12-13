@@ -24,6 +24,28 @@ P256_RFC_PK_E = "04c07836a0206e04e31d8ae99bfd549380b072a1b1b82e563c935c095827824
 
 P256_RFC_ECDH = "a65d78f0f0b1a25e3f63a1447a8ec2ea0cb84b9b0d2e76332c8a92253ba4ace2"
 
+P256_ORDER_BYTES = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551".hexbytes
+
+# Straightforward reference: value in [1, n - 1] by lexicographic comparison
+# of the big-endian bytes.
+def p256_reference_in_range(b : Bytes) : Bool
+  b.size == 32 && (b <=> P256_ORDER_BYTES) < 0 && b.any? { |x| x != 0 }
+end
+
+# *b* plus a small signed *delta*, as 32 big-endian bytes.
+def p256_add_small(b : Bytes, delta : Int32) : Bytes
+  out = b.dup
+  i = 31
+  carry = delta
+  while carry != 0 && i >= 0
+    v = out[i].to_i + carry
+    out[i] = (v & 0xff).to_u8
+    carry = v >> 8
+    i -= 1
+  end
+  out
+end
+
 describe Age::P256 do
   describe ".public_from_private" do
     it "derives the base point from the scalar 1" do
@@ -181,6 +203,47 @@ describe Age::P256 do
     it "rejects a public key of the wrong length" do
       assert_raises(Age::Error) { Age::P256.decompress(Bytes.new(34)) }
       assert_raises(Age::Error) { Age::P256.compress(Bytes.new(64)) }
+    end
+  end
+
+  describe "scalar range check" do
+    it "rejects 0, n, n + 1 and all 0xFF" do
+      [Bytes.new(32), P256_ORDER_BYTES, p256_add_small(P256_ORDER_BYTES, 1), Bytes.new(32, 0xff_u8)].each do |bad|
+        assert_equal false, Age::P256.scalar_in_range?(bad)
+        assert_raises(Age::Error) { Age::P256.public_from_private(bad) }
+        assert_raises(Age::Error) { Age::P256.uncompressed_from_private(bad) }
+      end
+    end
+
+    it "accepts 1 and n - 1" do
+      one = Bytes.new(32)
+      one[31] = 1_u8
+      [one, p256_add_small(P256_ORDER_BYTES, -1)].each do |good|
+        assert_equal true, Age::P256.scalar_in_range?(good)
+        assert_equal 33, Age::P256.public_from_private(good).size
+      end
+    end
+
+    it "rejects a wrong size" do
+      assert_equal false, Age::P256.scalar_in_range?(Bytes.new(31, 1_u8))
+      assert_equal false, Age::P256.scalar_in_range?(Bytes.new(33, 1_u8))
+    end
+
+    it "agrees with a byte-wise reference on random values and limb boundaries" do
+      random = Random.new(41_u64)
+      1000.times do
+        candidate = random.random_bytes(32)
+        # Share a random-length prefix with n so the comparison is decided at
+        # every byte position, not only the first.
+        prefix = random.rand(0..32)
+        P256_ORDER_BYTES[0, prefix].copy_to(candidate)
+        candidate[prefix] = (P256_ORDER_BYTES[prefix].to_i + random.rand(-1..1)).clamp(0, 255).to_u8 if prefix < 32
+        assert_equal p256_reference_in_range(candidate), Age::P256.scalar_in_range?(candidate)
+      end
+      1000.times do
+        candidate = random.random_bytes(32)
+        assert_equal p256_reference_in_range(candidate), Age::P256.scalar_in_range?(candidate)
+      end
     end
   end
 end
