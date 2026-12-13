@@ -105,22 +105,27 @@ module Age
       # each block only resets back to that state.
       hmac = HMAC::Context.new(password)
 
-      written = 0
-      counter = 0_u32
-      while written < dk_len
-        counter &+= 1
-        salt_counter[salt.size] = (counter >> 24).to_u8!
-        salt_counter[salt.size + 1] = (counter >> 16).to_u8!
-        salt_counter[salt.size + 2] = (counter >> 8).to_u8!
-        salt_counter[salt.size + 3] = counter.to_u8!
+      begin
+        written = 0
+        counter = 0_u32
+        while written < dk_len
+          counter &+= 1
+          salt_counter[salt.size] = (counter >> 24).to_u8!
+          salt_counter[salt.size + 1] = (counter >> 16).to_u8!
+          salt_counter[salt.size + 2] = (counter >> 8).to_u8!
+          salt_counter[salt.size + 3] = counter.to_u8!
 
-        hmac.reset
-        hmac.update(salt_counter)
-        hmac.final(block)
+          hmac.reset
+          hmac.update(salt_counter)
+          hmac.final(block)
 
-        take = Math.min(HMAC::DIGEST_SIZE, dk_len - written)
-        block[0, take].copy_to(output + written)
-        written += take
+          take = Math.min(HMAC::DIGEST_SIZE, dk_len - written)
+          block[0, take].copy_to(output + written)
+          written += take
+        end
+      ensure
+        hmac.wipe
+        Secure.zeroize(block)
       end
 
       output

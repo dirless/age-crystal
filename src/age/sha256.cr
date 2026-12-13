@@ -69,6 +69,17 @@ module Age
         @state
       end
 
+      # Overwrite the chaining value and the buffered block with zeros, for a
+      # context that absorbed secret data (an HMAC pad or message). The context
+      # is not usable afterwards without `#reset` or `#load_state`. Idempotent
+      # and allocation free.
+      def wipe : Nil
+        Secure.zeroize(@state.to_slice)
+        Secure.zeroize(@block.to_slice)
+        @block_len = 0
+        @total_bytes = 0_u64
+      end
+
       def load_state(state : StaticArray(UInt32, 8), total_bytes : UInt64) : Nil
         @state = state
         @block_len = 0

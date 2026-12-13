@@ -172,6 +172,37 @@ describe Age::HMAC do
         context.final.hexstring
     end
 
+    it "wipes the key-derived state and is idempotent" do
+      key = Bytes.new(48) { |i| (i * 3 + 1).to_u8! }
+      data = "message".to_slice
+      expected = Age::HMAC.digest(key, data).hexstring
+
+      context = Age::HMAC::Context.new(key)
+      context.update(data)
+      context.wipe
+      context.wipe
+      # Nothing of the key survives: a restarted MAC is no longer the real one.
+      context.reset
+      context.update(data)
+      refute_equal expected, context.final.hexstring
+
+      # The one-shot helper wipes its own context without disturbing the result.
+      assert_equal expected, Age::HMAC.digest(key, data).hexstring
+      # The caller's key is never touched.
+      assert_equal Bytes.new(48) { |i| (i * 3 + 1).to_u8! }, key
+    end
+
+    it "wipes a SHA-256 context back to zero" do
+      context = Age::SHA256::Context.new
+      context.update(Bytes.new(100, 0xab_u8))
+      context.wipe
+      context.wipe
+      assert_equal StaticArray(UInt32, 8).new(0_u32), context.state
+      context.reset
+      context.update("abc".to_slice)
+      assert_equal Age::SHA256.digest("abc".to_slice).hexstring, context.final.hexstring
+    end
+
     it "restarts on the same key after final" do
       key = Bytes.new(48) { |i| (i * 3 + 1).to_u8! }
       data = Bytes.new(300) { |i| (i * 7 % 256).to_u8! }

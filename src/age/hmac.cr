@@ -22,28 +22,53 @@ module Age
       def initialize(key : Bytes)
         # RFC 2104 section 2: a key longer than the block is hashed first, a
         # shorter one is zero padded to the block size.
+        #
+        # `padded_key` and `pad` hold the raw key (or its hash) and the pad
+        # blocks derived from it, so both are wiped on the way out. They are
+        # locals, so `to_slice` views the real stack storage.
         padded_key = StaticArray(UInt8, BLOCK_SIZE).new(0_u8)
-        if key.size > BLOCK_SIZE
-          SHA256.digest(key).copy_to(padded_key.to_slice)
-        else
-          key.copy_to(padded_key.to_slice)
+        pad = StaticArray(UInt8, BLOCK_SIZE).new(0_u8)
+        begin
+          if key.size > BLOCK_SIZE
+            hashed = SHA256.digest(key)
+            begin
+              hashed.copy_to(padded_key.to_slice)
+            ensure
+              Secure.zeroize(hashed)
+            end
+          else
+            key.copy_to(padded_key.to_slice)
+          end
+
+          # HMAC(K, m) = H((K ^ opad) || H((K ^ ipad) || m)). Each pad is exactly
+          # one block, so absorbing it here compresses it once and leaves the
+          # chaining value this context starts every message from.
+          BLOCK_SIZE.times { |i| pad[i] = padded_key[i] ^ 0x36_u8 }
+          @inner = SHA256::Context.new
+          @inner.update(pad.to_slice)
+          @inner_prefix = @inner.state
+
+          BLOCK_SIZE.times { |i| pad[i] = padded_key[i] ^ 0x5c_u8 }
+          @outer = SHA256::Context.new
+          @outer.update(pad.to_slice)
+          @outer_prefix = @outer.state
+        ensure
+          Secure.zeroize(padded_key.to_slice, pad.to_slice)
         end
 
-        # HMAC(K, m) = H((K ^ opad) || H((K ^ ipad) || m)). Each pad is exactly
-        # one block, so absorbing it here compresses it once and leaves the
-        # chaining value this context starts every message from.
-        pad = StaticArray(UInt8, BLOCK_SIZE).new(0_u8)
-        BLOCK_SIZE.times { |i| pad[i] = padded_key[i] ^ 0x36_u8 }
-        @inner = SHA256::Context.new
-        @inner.update(pad.to_slice)
-        @inner_prefix = @inner.state
-
-        BLOCK_SIZE.times { |i| pad[i] = padded_key[i] ^ 0x5c_u8 }
-        @outer = SHA256::Context.new
-        @outer.update(pad.to_slice)
-        @outer_prefix = @outer.state
-
         reset
+      end
+
+      # Overwrite everything derived from the key: both saved chaining values
+      # and both running SHA-256 states. The context cannot be used afterwards
+      # (a later `#reset` restores an all-zero prefix, so any MAC computed from
+      # it is wrong, and it never reveals the key). Idempotent and allocation
+      # free; call it in an `ensure` once a method-local context is done.
+      def wipe : Nil
+        @inner.wipe
+        @outer.wipe
+        Secure.zeroize(@inner_prefix.to_slice)
+        Secure.zeroize(@outer_prefix.to_slice)
       end
 
       # Start a new MAC under the same key.
@@ -73,17 +98,25 @@ module Age
         # heap: it only ever lives in this stack buffer.
         inner_digest = uninitialized StaticArray(UInt8, DIGEST_SIZE)
         inner = inner_digest.to_slice
-        @inner.final(inner)
-        @outer.update(inner)
-        @outer.final(dst)
+        begin
+          @inner.final(inner)
+          @outer.update(inner)
+          @outer.final(dst)
+        ensure
+          Secure.zeroize(inner)
+        end
       end
     end
 
     # Compute HMAC-SHA256 of *data* under *key*. Returns a 32-byte digest.
     def self.digest(key : Bytes, data : Bytes) : Bytes
       context = Context.new(key)
-      context.update(data)
-      context.final
+      begin
+        context.update(data)
+        context.final
+      ensure
+        context.wipe
+      end
     end
   end
 end

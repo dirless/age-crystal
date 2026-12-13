@@ -96,7 +96,11 @@ module Age
       # before the digest is complete, so the view stays valid.
       io.print "---"
       hmac_key = HKDF.sha256(file_key, Bytes.new(0), "header".to_slice, 32)
-      mac = HMAC.digest(hmac_key, io.to_slice)
+      begin
+        mac = HMAC.digest(hmac_key, io.to_slice)
+      ensure
+        Secure.zeroize(hmac_key)
+      end
       io.print " "
       io.puts b64_encode(mac)
 

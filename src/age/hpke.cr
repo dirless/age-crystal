@@ -85,17 +85,26 @@ module Age
       previous = Bytes.new(0)
       written = 0
       counter = 1_u8
-      while written < length
-        context = HMAC::Context.new(prk)
-        context.update(previous)
-        context.update(info)
-        context.update(counter)
-        block = context.final
-        take = Math.min(SHA256::DIGEST_SIZE, length - written)
-        block[0, take].copy_to(output + written)
-        written += take
-        previous = block
-        counter &+= 1_u8
+      begin
+        while written < length
+          context = HMAC::Context.new(prk)
+          begin
+            context.update(previous)
+            context.update(info)
+            context.update(counter)
+            block = context.final
+          ensure
+            context.wipe
+          end
+          Secure.zeroize(previous)
+          take = Math.min(SHA256::DIGEST_SIZE, length - written)
+          block[0, take].copy_to(output + written)
+          written += take
+          previous = block
+          counter &+= 1_u8
+        end
+      ensure
+        Secure.zeroize(previous)
       end
       output
     end
@@ -116,7 +125,12 @@ module Age
 
     # LabeledExtract, RFC 9180 section 4.
     def self.labeled_extract(suite_id : Bytes, salt : Bytes, label : String, ikm : Bytes) : Bytes
-      extract(salt, labeled_input(suite_id, label, ikm))
+      input = labeled_input(suite_id, label, ikm)
+      begin
+        extract(salt, input)
+      ensure
+        Secure.zeroize(input)
+      end
     end
 
     # LabeledExpand, RFC 9180 section 4.
