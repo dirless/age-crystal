@@ -114,7 +114,7 @@ module Age
     end
 
     def initialize(passphrase : String, @log_n : Int32 = Scrypt::DEFAULT_LOG_N)
-      raise ArgumentError.new("log_n must be at least 1") if @log_n < 1
+      raise ArgumentError.new("log_n must be between 1 and #{Scrypt::MAX_LOG_N}") unless 1 <= @log_n <= Scrypt::MAX_LOG_N
       # One slice for the whole lifetime of the recipient: wrapping never copies
       # the passphrase again.
       @passphrase = passphrase.to_slice
@@ -275,7 +275,7 @@ module Age
     @passphrase : Bytes
 
     def initialize(passphrase : String, @max_log_n : Int32 = DEFAULT_MAX_LOG_N)
-      raise ArgumentError.new("max_log_n must be at least 1") if @max_log_n < 1
+      raise ArgumentError.new("max_log_n must be between 1 and #{Scrypt::MAX_LOG_N}") unless 1 <= @max_log_n <= Scrypt::MAX_LOG_N
       # One slice for the whole lifetime of the identity, as in ScryptRecipient.
       @passphrase = passphrase.to_slice
     end

@@ -280,11 +280,28 @@ describe Age::ScryptIdentity do
       end
     end
 
-    it "raises Age::Error when a caller-raised cap exceeds what scrypt can represent" do
+    it "rejects a max_log_n above what scrypt can represent at construction" do
+      assert_raises(ArgumentError) { Age::ScryptIdentity.new("passphrase", max_log_n: 31) }
+      assert_raises(ArgumentError) { Age::ScryptIdentity.new("passphrase", max_log_n: 0) }
+    end
+
+    it "raises Age::Error for a hostile work factor at the default cap" do
       stanza = Age::ScryptRecipient.new("passphrase", 10).wrap(Random::Secure.random_bytes(Age::FILE_KEY_SIZE))
       hostile = Age::Format::Stanza.new("scrypt", [stanza.args[0], "31"], stanza.body)
 
-      assert_raises(Age::Error) { Age::ScryptIdentity.new("passphrase", max_log_n: 40).unwrap([hostile]) }
+      assert_raises(Age::Error) { Age::ScryptIdentity.new("passphrase").unwrap([hostile]) }
+    end
+
+    it "accepts the largest max_log_n and rejects a hostile 31 with Age::Error" do
+      stanza = Age::ScryptRecipient.new("passphrase", 10).wrap(Random::Secure.random_bytes(Age::FILE_KEY_SIZE))
+      hostile = Age::Format::Stanza.new("scrypt", [stanza.args[0], "31"], stanza.body)
+
+      assert_raises(Age::Error) { Age::ScryptIdentity.new("passphrase", max_log_n: 30).unwrap([hostile]) }
+    end
+
+    it "rejects a recipient log_n above what scrypt can represent at construction" do
+      assert_raises(ArgumentError) { Age::ScryptRecipient.new("passphrase", 31) }
+      assert_raises(ArgumentError) { Age::ScryptRecipient.new("passphrase", 0) }
     end
 
     it "returns nil when the header has no scrypt stanza" do

@@ -17,6 +17,9 @@ module Age
     # p = 1, which is the age CLI tuning of about 256 MiB and one second).
     DEFAULT_LOG_N = 18
 
+    # Largest log_n `derive_passphrase_key` accepts (N = 2^30 still fits Int32).
+    MAX_LOG_N = 30
+
     # The age spec salts the passphrase KDF with 16 random bytes.
     SALT_SIZE = 16
 
@@ -70,7 +73,7 @@ module Age
     def self.derive_passphrase_key(passphrase : Bytes, salt : Bytes, log_n : Int32 = DEFAULT_LOG_N) : Bytes
       # A work factor the shift cannot represent would be rejected by `hash`
       # anyway, but with a misleading power-of-two message.
-      raise Error.new("scrypt log_n must be between 1 and 30") unless 1 <= log_n <= 30
+      raise Error.new("scrypt log_n must be between 1 and #{MAX_LOG_N}") unless 1 <= log_n <= MAX_LOG_N
 
       # age passes the info string as a prefix of the salt, so join the two once
       # into the buffer scrypt sees.
