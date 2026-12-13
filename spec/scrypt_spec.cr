@@ -29,16 +29,19 @@ describe Age::Scrypt do
     end
 
     it "raises for an N that is not a power of two" do
-      assert_raises(ArgumentError) do
+      assert_raises(Age::Error) do
         Age::Scrypt.hash(Bytes.empty, Bytes.empty, 15, 1, 1, 64)
       end
     end
 
     it "raises for out-of-range parameters" do
-      assert_raises(ArgumentError) { Age::Scrypt.hash(Bytes.empty, Bytes.empty, 1, 1, 1, 64) }
-      assert_raises(ArgumentError) { Age::Scrypt.hash(Bytes.empty, Bytes.empty, 16, 0, 1, 64) }
-      assert_raises(ArgumentError) { Age::Scrypt.hash(Bytes.empty, Bytes.empty, 16, 1, 0, 64) }
-      assert_raises(ArgumentError) { Age::Scrypt.hash(Bytes.empty, Bytes.empty, 16, 1, 1, -1) }
+      assert_raises(Age::Error) { Age::Scrypt.hash(Bytes.empty, Bytes.empty, 1, 1, 1, 64) }
+      assert_raises(Age::Error) { Age::Scrypt.hash(Bytes.empty, Bytes.empty, 16, 0, 1, 64) }
+      assert_raises(Age::Error) { Age::Scrypt.hash(Bytes.empty, Bytes.empty, 16, 1, 0, 64) }
+      assert_raises(Age::Error) { Age::Scrypt.hash(Bytes.empty, Bytes.empty, 16, 1, 1, -1) }
+      # r and p so large that one block or the PBKDF2 output cannot be sliced.
+      assert_raises(Age::Error) { Age::Scrypt.hash(Bytes.empty, Bytes.empty, 16, 1 << 24, 1, 64) }
+      assert_raises(Age::Error) { Age::Scrypt.hash(Bytes.empty, Bytes.empty, 16, 1 << 20, 1 << 20, 64) }
     end
   end
 
@@ -81,8 +84,8 @@ describe Age::Scrypt do
     it "raises for a work factor outside 1..30" do
       salt = Bytes.new(16, 1_u8)
 
-      assert_raises(ArgumentError) { Age::Scrypt.derive_passphrase_key("passphrase".to_slice, salt, 0) }
-      assert_raises(ArgumentError) { Age::Scrypt.derive_passphrase_key("passphrase".to_slice, salt, 31) }
+      assert_raises(Age::Error) { Age::Scrypt.derive_passphrase_key("passphrase".to_slice, salt, 0) }
+      assert_raises(Age::Error) { Age::Scrypt.derive_passphrase_key("passphrase".to_slice, salt, 31) }
     end
   end
 end

@@ -27,31 +27,38 @@ module Age
     # BlockMix operates on 64-byte blocks, and 2r of them form one ROMix input.
     BLOCK_SIZE = 64
 
-    # scrypt(password, salt, N, r, p, dkLen), RFC 7914 section 6.
-    def self.hash(password : Bytes, salt : Bytes, n : Int32, r : Int32, p : Int32, dk_len : Int32) : Bytes
-      raise ArgumentError.new("N must be a power of two greater than 1") unless n > 1 && (n & (n - 1)) == 0
-      raise ArgumentError.new("r must be at least 1") if r < 1
-      raise ArgumentError.new("p must be at least 1") if p < 1
-      raise ArgumentError.new("dk_len must not be negative") if dk_len < 0
+    # Largest single V chunk, in bytes. A Crystal slice is sized by an Int32, so
+    # the full N * 128 * r buffer (4 GiB at N = 2^22, r = 8) cannot be one Bytes.
+    # V is held as equal chunks of a power-of-two number of blocks instead.
+    MAX_CHUNK_BYTES = 1_i64 << 30
 
+    # scrypt(password, salt, N, r, p, dkLen), RFC 7914 section 6. Parameters out
+    # of range raise `Age::Error`, so a hostile stanza can never leak another
+    # exception type out of `Age.decrypt`.
+    def self.hash(password : Bytes, salt : Bytes, n : Int32, r : Int32, p : Int32, dk_len : Int32) : Bytes
+      raise Error.new("scrypt N must be a power of two greater than 1") unless n > 1 && (n & (n - 1)) == 0
+      raise Error.new("scrypt r must be at least 1") if r < 1
+      raise Error.new("scrypt p must be at least 1") if p < 1
+      raise Error.new("scrypt dk_len must not be negative") if dk_len < 0
+      # One block is 128 * r bytes and must fit a chunk; p blocks form the
+      # PBKDF2 output, which is a single slice.
+      raise Error.new("scrypt r is too large") if r.to_i64 * 128 > MAX_CHUNK_BYTES
       block_len = 128 * r
-      # ROMix holds N blocks of 128 * r bytes at once. A size that does not fit
-      # an Int32 would wrap silently and slice V at the wrong offsets.
-      raise ArgumentError.new("N * 128 * r is too large") if n.to_i64 * block_len > Int32::MAX
+      raise Error.new("scrypt p * 128 * r is too large") if p.to_i64 * block_len > Int32::MAX
 
       # Step 1: B = PBKDF2(P, S, 1, p * 128 * r), then ROMix every block in place.
       blocks = pbkdf2_sha256(password, salt, p * block_len)
-      i = 0
-      while i < p
-        romix(blocks[i * block_len, block_len], n, r)
-        i += 1
-      end
-
-      # Step 3: DK = PBKDF2(P, B, 1, dkLen). B is derived from the passphrase
-      # and the scrambled output, so it is wiped before the buffers go away.
       begin
+        i = 0
+        while i < p
+          romix(blocks[i * block_len, block_len], n, r)
+          i += 1
+        end
+
+        # Step 3: DK = PBKDF2(P, B, 1, dkLen).
         pbkdf2_sha256(password, blocks, dk_len)
       ensure
+        # B is derived from the passphrase and the scrambled output.
         Secure.zeroize(blocks)
       end
     end
@@ -61,9 +68,9 @@ module Age
     # recipient). Pass the stanza's logN here when converting an existing file;
     # the default is what a new passphrase file should be written with.
     def self.derive_passphrase_key(passphrase : Bytes, salt : Bytes, log_n : Int32 = DEFAULT_LOG_N) : Bytes
-      # A work factor the shift or the V allocation cannot represent would be
-      # rejected by `hash` anyway, but with a misleading power-of-two message.
-      raise ArgumentError.new("log_n must be between 1 and 30") unless 1 <= log_n <= 30
+      # A work factor the shift cannot represent would be rejected by `hash`
+      # anyway, but with a misleading power-of-two message.
+      raise Error.new("scrypt log_n must be between 1 and 30") unless 1 <= log_n <= 30
 
       # age passes the info string as a prefix of the salt, so join the two once
       # into the buffer scrypt sees.
@@ -121,49 +128,70 @@ module Age
 
     # RFC 7914 section 5 ROMix: fill V with N successive BlockMix outputs, then
     # walk N data-dependent indices, folding a stored block back in each time.
+    #
+    # V is N blocks of 128 * r bytes, which exceeds an Int32 slice at N = 2^21
+    # with r = 8. It is stored as chunks of `per_chunk` blocks (a power of two,
+    # so block j lives in chunk `j >> shift` at block `j & mask`), and every
+    # offset is computed in 64 bits.
     private def self.romix(block : Bytes, n : Int32, r : Int32) : Nil
       block_len = 128 * r
-      v = Bytes.new(block_len * n)
+      shift = 0
+      while (1_i64 << (shift + 1)) * block_len <= MAX_CHUNK_BYTES && (1_i64 << (shift + 1)) <= n
+        shift += 1
+      end
+      per_chunk = 1_i64 << shift
+      mask = (per_chunk - 1).to_u64
+      chunk_count = (n.to_i64 // per_chunk).to_i32
+
+      chunks = Array(Bytes).new(chunk_count)
       x = Bytes.new(block_len)
       y = Bytes.new(block_len)
-      block.copy_to(x)
+      begin
+        chunk_count.times { chunks << Bytes.new((per_chunk * block_len).to_i32) }
+        block.copy_to(x)
 
-      i = 0
-      while i < n
-        x.copy_to(v + i * block_len)
-        block_mix(x, y, r)
-        # BlockMix reads x and writes y, so the two swap roles instead of the
-        # result being copied back.
-        x, y = y, x
-        i += 1
-      end
-
-      # Every buffer here comes from Bytes.new and every offset is a multiple of
-      # 128 * r, so all of them stay 8-byte aligned and a whole-word xor is
-      # safe. Xoring whole words instead of bytes says the same thing about the
-      # bytes and is several times fewer operations.
-      word_count = block_len // 8
-
-      i = 0
-      while i < n
-        # Integerify(X) is the first word of the last 64-byte block, read little
-        # endian. N is a power of two, so the modulus is a mask.
-        j = (integerify(x, r) & (n - 1).to_u64).to_i32
-        # X alternates between the two buffers, so its base pointer is taken
-        # per iteration.
-        x_words = x.to_unsafe.as(Pointer(UInt64))
-        v_words = v.to_unsafe.as(Pointer(UInt64)) + j * word_count
-        k = 0
-        while k < word_count
-          x_words[k] = x_words[k] ^ v_words[k]
-          k += 1
+        i = 0_u64
+        while i < n
+          dst = chunks[(i >> shift).to_i32].to_unsafe + (i & mask).to_i64 * block_len
+          x.to_unsafe.copy_to(dst, block_len)
+          block_mix(x, y, r)
+          # BlockMix reads x and writes y, so the two swap roles instead of the
+          # result being copied back.
+          x, y = y, x
+          i += 1
         end
-        block_mix(x, y, r)
-        x, y = y, x
-        i += 1
-      end
 
-      x.copy_to(block)
+        # Every buffer here comes from Bytes.new and every offset is a multiple
+        # of 128 * r, so all of them stay 8-byte aligned and a whole-word xor is
+        # safe. Xoring whole words instead of bytes says the same thing about the
+        # bytes and is several times fewer operations.
+        word_count = block_len // 8
+
+        i = 0_u64
+        while i < n
+          # Integerify(X) is the first word of the last 64-byte block, read
+          # little endian. N is a power of two, so the modulus is a mask.
+          j = integerify(x, r) & (n - 1).to_u64
+          # X alternates between the two buffers, so its base pointer is taken
+          # per iteration.
+          x_words = x.to_unsafe.as(Pointer(UInt64))
+          v_words = (chunks[(j >> shift).to_i32].to_unsafe + (j & mask).to_i64 * block_len).as(Pointer(UInt64))
+          k = 0
+          while k < word_count
+            x_words[k] = x_words[k] ^ v_words[k]
+            k += 1
+          end
+          block_mix(x, y, r)
+          x, y = y, x
+          i += 1
+        end
+
+        x.copy_to(block)
+      ensure
+        chunks.each { |chunk| Secure.zeroize(chunk) }
+        Secure.zeroize(x)
+        Secure.zeroize(y)
+      end
     end
 
     # RFC 7914 section 4 BlockMix: X takes B[2r-1] xor B[i] through the

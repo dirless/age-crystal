@@ -240,6 +240,26 @@ describe Age::ScryptIdentity do
       end
     end
 
+    it "rejects work factors above the default cap with Age::Error before running scrypt" do
+      stanza = Age::ScryptRecipient.new("passphrase", 10).wrap(Random::Secure.random_bytes(Age::FILE_KEY_SIZE))
+      salt = stanza.args[0]
+
+      assert_equal 22, Age::ScryptIdentity::DEFAULT_MAX_LOG_N
+      [23, 31, 1000].each do |log_n|
+        hostile = Age::Format::Stanza.new("scrypt", [salt, log_n.to_s], stanza.body)
+        assert_raises_message(Age::Error, "scrypt work factor too large") do
+          Age::ScryptIdentity.new("passphrase").unwrap([hostile])
+        end
+      end
+    end
+
+    it "raises Age::Error when a caller-raised cap exceeds what scrypt can represent" do
+      stanza = Age::ScryptRecipient.new("passphrase", 10).wrap(Random::Secure.random_bytes(Age::FILE_KEY_SIZE))
+      hostile = Age::Format::Stanza.new("scrypt", [stanza.args[0], "31"], stanza.body)
+
+      assert_raises(Age::Error) { Age::ScryptIdentity.new("passphrase", max_log_n: 40).unwrap([hostile]) }
+    end
+
     it "returns nil when the header has no scrypt stanza" do
       identity = Age::ScryptIdentity.new("passphrase")
       x25519_stanza = Age::X25519Recipient.new(Age.keygen.public_key).wrap(Random::Secure.random_bytes(Age::FILE_KEY_SIZE))
