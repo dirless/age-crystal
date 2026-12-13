@@ -323,6 +323,17 @@ describe Age do
       end
     end
 
+    it "rejects a secret key with a wrong HRP in public_key and keypair_from_secret" do
+      bad = Age::SecretKey.new(Age::Bech32.encode("age-secret-key-1x", Random::Secure.random_bytes(32)).upcase)
+      assert_raises(Age::Error) { bad.public_key }
+      assert_raises(Age::Error) { Age.keypair_from_secret(bad.value) }
+    end
+
+    it "rejects a post-quantum secret key with a wrong HRP in public_key" do
+      bad = Age::SecretKey.new(Age::Bech32.encode("age-secret-key-pq-1x", Random::Secure.random_bytes(32)).upcase)
+      assert_raises(Age::Error) { bad.public_key }
+    end
+
     it "rejects an empty string as public key" do
       assert_raises(Age::Error) do
         Age::PublicKey.new("")
