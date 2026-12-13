@@ -144,10 +144,15 @@ module Age
         expected = TagV2.tag(info, enc, legacy ? recipient_hash_v1 : recipient_hash_v2)
         next unless ConstantTime.eq(tag, expected)
 
+        # Decapsulation failing (invalid P-256 half, or a wiped key) is a hard
+        # error; only an AEAD failure skips.
+        shared_secret = expanded_key.decap(enc)
         begin
-          return HPKE::MLKEM768P256Suite.open(enc, expanded_key, info.to_slice, Bytes.new(0), stanza.body)
+          return HPKE.open_once(HPKE::MLKEM768P256Suite.suite_id, shared_secret, info.to_slice, Bytes.new(0), stanza.body)
         rescue Error
           next
+        ensure
+          Secure.zeroize(shared_secret)
         end
       end
       nil

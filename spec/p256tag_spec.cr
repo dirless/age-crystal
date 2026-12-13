@@ -242,3 +242,28 @@ describe "p256tag age CLI interop" do
     assert_equal plaintext.hexstring, Age.decrypt(captured.to_slice, identity).hexstring
   end
 end
+
+describe "p256tag decapsulation versus AEAD failures" do
+  it "raises when the tag matches but the encapsulated key is off the curve" do
+    identity, recipient = p256tag_keypair
+    good = recipient.wrap(Random::Secure.random_bytes(Age::FILE_KEY_SIZE))
+    enc = Age::Format.b64_decode(good.args[1])
+    enc[enc.size - 1] ^= 0x01_u8
+    _, compressed = Age::Bech32.decode(recipient.public_key.value)
+    tag = Age::P256TagRecipient.tag(enc, compressed)
+    stanza = Age::Format::Stanza.new("p256tag", [Age::Format.b64_encode(tag), Age::Format.b64_encode(enc)], good.body)
+    assert_raises(Age::Error) { identity.unwrap([stanza]) }
+  end
+
+  it "skips a tagged stanza with a corrupted body and uses a later valid one" do
+    identity, recipient = p256tag_keypair
+    file_key = Random::Secure.random_bytes(Age::FILE_KEY_SIZE)
+    bad = recipient.wrap(Random::Secure.random_bytes(Age::FILE_KEY_SIZE))
+    bad_body = bad.body.dup
+    bad_body[0] ^= 0x01_u8
+    corrupted = Age::Format::Stanza.new("p256tag", bad.args, bad_body)
+    recovered = identity.unwrap([corrupted, recipient.wrap(file_key)])
+    flunk "unwrap returned nil" unless recovered
+    assert_equal file_key.hexstring, recovered.hexstring
+  end
+end

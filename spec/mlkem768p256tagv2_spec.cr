@@ -274,17 +274,6 @@ describe Age::MLKEM768P256TagV2Identity do
     tampered[0] ^= 0x01_u8
     assert_nil identity.unwrap([Age::Format::Stanza.new("mlkem768p256tagv2", good.args, tampered)])
   end
-
-  it "skips a stanza whose P-256 point is invalid even when the tag matches" do
-    identity, recipient = mlkem768p256tag_keypair
-    good = recipient.wrap(Random::Secure.random_bytes(Age::FILE_KEY_SIZE))
-    enc = Age::Format.b64_decode(good.args[1])
-    enc[1088 + 64] ^= 0x01_u8
-    _, bytes = Age::Bech32.decode(recipient.public_key.value, nil)
-    tag = Age::TagV2.tag(Age::MLKEM768P256TAGV2_INFO, enc, Age::SHA256.digest(bytes))
-    stanza = Age::Format::Stanza.new("mlkem768p256tagv2", [Age::Format.b64_encode(tag), Age::Format.b64_encode(enc)], good.body)
-    assert_nil identity.unwrap([stanza])
-  end
 end
 
 describe "mlkem768p256tagv2 headers" do
@@ -362,5 +351,53 @@ describe "legacy mlkem768p256tag stanza written by age v1.3.0" do
     assert String.new(file).includes?("\n-> mlkem768p256tag ")
     assert_equal "Hello from age v1.3.0 legacy tagged stanzas!\n",
       Age.decrypt_string(file, Age::MLKEM768P256TagV2Identity.new(secret))
+  end
+end
+
+private def hybrid_assert_offcurve_raises(type : String, info : String, legacy : Bool) : Nil
+  identity, recipient = mlkem768p256tag_keypair
+  good = hybrid_stanza(type, info, info, legacy, recipient, Random::Secure.random_bytes(Age::FILE_KEY_SIZE))
+  enc = Age::Format.b64_decode(good.args[1])
+  enc[1088 + 64] ^= 0x01_u8
+  _, bytes = Age::Bech32.decode(recipient.public_key.value, nil)
+  hash = legacy ? Age::SHA256.digest(bytes[1184..])[0, 4] : Age::SHA256.digest(bytes)
+  tag = Age::TagV2.tag(info, enc, hash)
+  stanza = Age::Format::Stanza.new(type, [Age::Format.b64_encode(tag), Age::Format.b64_encode(enc)], good.body)
+  raised = begin
+    identity.unwrap([stanza])
+    false
+  rescue Age::Error
+    true
+  end
+  raise "expected Age::Error for an off-curve #{type} enc" unless raised
+end
+
+private def hybrid_assert_corrupt_body_skipped(type : String, info : String, legacy : Bool) : Nil
+  identity, recipient = mlkem768p256tag_keypair
+  file_key = Random::Secure.random_bytes(Age::FILE_KEY_SIZE)
+  bad = hybrid_stanza(type, info, info, legacy, recipient, Random::Secure.random_bytes(Age::FILE_KEY_SIZE))
+  bad_body = bad.body.dup
+  bad_body[0] ^= 0x01_u8
+  corrupted = Age::Format::Stanza.new(type, bad.args, bad_body)
+  valid = hybrid_stanza(type, info, info, legacy, recipient, file_key)
+  recovered = identity.unwrap([corrupted, valid]) || raise "unwrap returned nil"
+  raise "wrong file key for #{type}" unless recovered == file_key
+end
+
+describe "mlkem768p256tagv2 decapsulation versus AEAD failures" do
+  it "raises for a tagged mlkem768p256tagv2 stanza whose P-256 half is off the curve" do
+    hybrid_assert_offcurve_raises("mlkem768p256tagv2", Age::MLKEM768P256TAGV2_INFO, false)
+  end
+
+  it "raises for a tagged legacy mlkem768p256tag stanza whose P-256 half is off the curve" do
+    hybrid_assert_offcurve_raises("mlkem768p256tag", Age::MLKEM768P256TAG_INFO, true)
+  end
+
+  it "skips a tagged mlkem768p256tagv2 stanza with a corrupted body and uses a later valid one" do
+    hybrid_assert_corrupt_body_skipped("mlkem768p256tagv2", Age::MLKEM768P256TAGV2_INFO, false)
+  end
+
+  it "skips a tagged legacy mlkem768p256tag stanza with a corrupted body and uses a later valid one" do
+    hybrid_assert_corrupt_body_skipped("mlkem768p256tag", Age::MLKEM768P256TAG_INFO, true)
   end
 end

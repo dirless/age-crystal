@@ -285,3 +285,50 @@ describe "legacy p256tag stanza written by age v1.3.0" do
       Age.decrypt_string(file, Age::P256TagV2Identity.new(secret))
   end
 end
+
+private def p256tagv2_assert_offcurve_raises(type : String, info : String, hash_size : Int32) : Nil
+  identity, recipient = p256tagv2_keypair
+  good = p256tag_stanza(type, info, info, hash_size, recipient, Random::Secure.random_bytes(Age::FILE_KEY_SIZE))
+  enc = Age::Format.b64_decode(good.args[1])
+  enc[enc.size - 1] ^= 0x01_u8
+  _, compressed = Age::Bech32.decode(recipient.public_key.value)
+  tag = Age::TagV2.tag(info, enc, Age::SHA256.digest(compressed)[0, hash_size])
+  stanza = Age::Format::Stanza.new(type, [Age::Format.b64_encode(tag), Age::Format.b64_encode(enc)], good.body)
+  raised = begin
+    identity.unwrap([stanza])
+    false
+  rescue Age::Error
+    true
+  end
+  raise "expected Age::Error for an off-curve #{type} enc" unless raised
+end
+
+private def p256tagv2_assert_corrupt_body_skipped(type : String, info : String, hash_size : Int32) : Nil
+  identity, recipient = p256tagv2_keypair
+  file_key = Random::Secure.random_bytes(Age::FILE_KEY_SIZE)
+  bad = p256tag_stanza(type, info, info, hash_size, recipient, Random::Secure.random_bytes(Age::FILE_KEY_SIZE))
+  bad_body = bad.body.dup
+  bad_body[0] ^= 0x01_u8
+  corrupted = Age::Format::Stanza.new(type, bad.args, bad_body)
+  valid = p256tag_stanza(type, info, info, hash_size, recipient, file_key)
+  recovered = identity.unwrap([corrupted, valid]) || raise "unwrap returned nil"
+  raise "wrong file key for #{type}" unless recovered == file_key
+end
+
+describe "p256tagv2 decapsulation versus AEAD failures" do
+  it "raises for a tagged p256tagv2 stanza whose encapsulated key is off the curve" do
+    p256tagv2_assert_offcurve_raises("p256tagv2", Age::P256TAGV2_INFO, 32)
+  end
+
+  it "raises for a tagged legacy p256tag stanza whose encapsulated key is off the curve" do
+    p256tagv2_assert_offcurve_raises("p256tag", Age::P256TAG_INFO, 4)
+  end
+
+  it "skips a tagged p256tagv2 stanza with a corrupted body and uses a later valid one" do
+    p256tagv2_assert_corrupt_body_skipped("p256tagv2", Age::P256TAGV2_INFO, 32)
+  end
+
+  it "skips a tagged legacy p256tag stanza with a corrupted body and uses a later valid one" do
+    p256tagv2_assert_corrupt_body_skipped("p256tag", Age::P256TAG_INFO, 4)
+  end
+end

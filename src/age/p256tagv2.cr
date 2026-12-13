@@ -151,11 +151,14 @@ module Age
         # without any KEM work.
         next unless ConstantTime.eq(tag, TagV2.tag(info, enc, recipient_hash))
 
+        # Decapsulation failing is a hard error; only an AEAD failure skips.
+        shared_secret = HPKE::P256Suite.decap(enc, @private_key, @uncompressed)
         begin
-          return HPKE::P256Suite.open(
-            enc, @private_key, info.to_slice, Bytes.new(0), stanza.body, @uncompressed)
+          return HPKE.open_once(HPKE::P256Suite.suite_id, shared_secret, info.to_slice, Bytes.new(0), stanza.body)
         rescue Error
           next
+        ensure
+          Secure.zeroize(shared_secret)
         end
       end
       nil

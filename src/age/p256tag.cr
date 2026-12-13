@@ -185,13 +185,17 @@ module Age
         # without ever touching the AEAD.
         next unless ConstantTime.eq(tag, P256TagRecipient.tag_from_hash(enc, @recipient_hash))
 
+        # Decapsulation failing (an invalid encapsulated key) is a hard error,
+        # as in age's reference identity; only an AEAD failure is a skip.
+        shared_secret = HPKE::P256Suite.decap(enc, @private_key, @uncompressed)
         begin
-          return HPKE::P256Suite.open(
-            enc, @private_key, P256TAG_INFO.to_slice, Bytes.new(0), stanza.body, @uncompressed)
+          return HPKE.open_once(HPKE::P256Suite.suite_id, shared_secret, P256TAG_INFO.to_slice, Bytes.new(0), stanza.body)
         rescue Error
           # The tag matched but the AEAD did not: this key cannot decrypt this
           # stanza, so a later stanza may still be ours.
           next
+        ensure
+          Secure.zeroize(shared_secret)
         end
       end
       nil
