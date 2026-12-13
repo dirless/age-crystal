@@ -150,6 +150,41 @@ describe Age::SHA3 do
     end
   end
 
+  describe "finalization" do
+    it "raises on a second final for SHA3-256" do
+      context = Age::SHA3::SHA3256::Context.new
+      context.update("abc".to_slice)
+      first = context.final
+      assert_raises(ArgumentError) { context.final }
+      context.reset
+      context.update("abc".to_slice)
+      assert_equal first.hexstring, context.final.hexstring
+    end
+
+    it "raises on a second final for SHA3-512" do
+      context = Age::SHA3::SHA3512::Context.new
+      context.final
+      assert_raises(ArgumentError) { context.final(Bytes.new(64)) }
+    end
+
+    it "keeps streaming SHAKE256 squeezes working in pieces" do
+      context = Age::SHA3::SHAKE256::Context.new
+      context.update("abc".to_slice)
+      pieces = IO::Memory.new
+      [1, 7, 136, 100, 56].each { |n| pieces.write(context.squeeze(n)) }
+      assert_equal Age::SHA3::SHAKE256.digest("abc".to_slice, 300).hexstring, pieces.to_slice.hexstring
+    end
+
+    it "wipe returns a context to its initial state" do
+      context = Age::SHA3::SHAKE256::Context.new
+      context.update("secret".to_slice)
+      context.squeeze(8)
+      context.wipe
+      context.update("abc".to_slice)
+      assert_equal Age::SHA3::SHAKE256.digest("abc".to_slice, 32).hexstring, context.squeeze(32).hexstring
+    end
+  end
+
   describe "SHAKE256" do
     it "produces 64 bytes for the empty message" do
       assert_equal "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f" \

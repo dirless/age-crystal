@@ -21,6 +21,8 @@
 # ML-KEM (src/age/mlkem.cr) uses SHA3-256 as H, SHA3-512 as G, SHAKE256 as the
 # PRF and J, and SHAKE128 as the XOF that expands the matrix seed.
 
+require "./secure"
+
 module Age
   module SHA3
     # Keccak-f[1600] round constants: iota step, FIPS 202 section 3.2.5.
@@ -83,6 +85,19 @@ module Age
         @block_len = 0
         @squeezed = false
         @squeeze_offset = 0
+      end
+
+      # Zero the Keccak state and the partial block, then return to the freshly
+      # constructed state. Use it on a context that absorbed secret input.
+      def wipe : Nil
+        Secure.zeroize(@state.to_slice)
+        Secure.zeroize(@block.to_slice)
+        reset
+      end
+
+      # True once output has been squeezed (padding applied).
+      def finalized? : Bool
+        @squeezed
       end
 
       def update(data : Bytes) : Nil
@@ -293,6 +308,7 @@ module Age
         # The context is left finalized; call `#reset` before reusing it.
         def final(dst : Bytes) : Nil
           raise IndexError.new if dst.size < DIGEST_SIZE
+          raise ArgumentError.new("SHA-3 context already finalized") if finalized?
           squeeze(dst[0, DIGEST_SIZE])
         end
       end
@@ -329,6 +345,7 @@ module Age
 
         def final(dst : Bytes) : Nil
           raise IndexError.new if dst.size < DIGEST_SIZE
+          raise ArgumentError.new("SHA-3 context already finalized") if finalized?
           squeeze(dst[0, DIGEST_SIZE])
         end
       end

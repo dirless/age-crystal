@@ -782,32 +782,36 @@ module Age
             raise Error.new("MLKEM768-P256 seed must be #{NSK} bytes")
           end
           stream = SHA3::SHAKE256::Context.new
-          stream.update(seed)
-          mlkem_seed = stream.squeeze(MLKEM768::SEED_SIZE)
-          scalar = Bytes.new(0)
-          point = Bytes.new(0)
-          MAX_SCALAR_CANDIDATES.times do
-            candidate = stream.squeeze(32)
-            begin
-              point = Age::P256.uncompressed_from_private(candidate)
-              scalar = candidate
-              break
-            rescue Error
-              # Out of range: the next 32 bytes of the stream are the next candidate.
-              Secure.zeroize(candidate)
-            end
-          end
-          if scalar.empty?
-            Secure.zeroize(mlkem_seed)
-            raise Error.new("MLKEM768-P256 seed expansion found no valid P-256 scalar")
-          end
-          @p256_private = scalar
-          @p256_public = point
           begin
-            encapsulation_key, @decapsulation_key = MLKEM768.generate(mlkem_seed)
-            @public_key = HPKE.concat(encapsulation_key, @p256_public)
+            stream.update(seed)
+            mlkem_seed = stream.squeeze(MLKEM768::SEED_SIZE)
+            scalar = Bytes.new(0)
+            point = Bytes.new(0)
+            MAX_SCALAR_CANDIDATES.times do
+              candidate = stream.squeeze(32)
+              begin
+                point = Age::P256.uncompressed_from_private(candidate)
+                scalar = candidate
+                break
+              rescue Error
+                # Out of range: the next 32 bytes of the stream are the next candidate.
+                Secure.zeroize(candidate)
+              end
+            end
+            if scalar.empty?
+              Secure.zeroize(mlkem_seed)
+              raise Error.new("MLKEM768-P256 seed expansion found no valid P-256 scalar")
+            end
+            @p256_private = scalar
+            @p256_public = point
+            begin
+              encapsulation_key, @decapsulation_key = MLKEM768.generate(mlkem_seed)
+              @public_key = HPKE.concat(encapsulation_key, @p256_public)
+            ensure
+              Secure.zeroize(mlkem_seed)
+            end
           ensure
-            Secure.zeroize(mlkem_seed)
+            stream.wipe
           end
         end
 
