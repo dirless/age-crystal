@@ -1,5 +1,29 @@
 require "./support/minitest_helper"
 
+# Lazily yields `total` copies of one byte and counts what was read, so a test
+# can bound consumption without allocating the stream.
+class CountingIO < IO
+  getter consumed = 0_i64
+
+  def initialize(@total : Int64, @byte : UInt8 = 'a'.ord.to_u8)
+  end
+
+  def initialize(total : Int, @byte : UInt8 = 'a'.ord.to_u8)
+    @total = total.to_i64
+  end
+
+  def read(slice : Bytes) : Int32
+    n = {slice.size.to_i64, @total - @consumed}.min.to_i
+    slice[0, n].fill(@byte)
+    @consumed += n
+    n
+  end
+
+  def write(slice : Bytes) : Nil
+    raise "read only"
+  end
+end
+
 describe Age::Format do
   it "writes a single stanza with a base64 body and a footer MAC" do
     body = Bytes.new(32, 0xaa_u8)
@@ -144,6 +168,35 @@ describe Age::Format do
       # would satisfy the assertion just as well.
       assert_raises_message(Age::Error, "header too large") do
         Age::Format.read_header(IO::Memory.new(big))
+      end
+    end
+
+    it "stops reading a newline-free stream at the header cap" do
+      counting = CountingIO.new(16 * 1024 * 1024)
+      assert_raises_message(Age::Error, "header too large") { Age::Format.read_header(counting) }
+      assert counting.consumed <= Age::Format::MAX_HEADER_SIZE + 1, "consumed #{counting.consumed} bytes"
+    end
+
+    it "stops reading invalid UTF-8 without a newline at the header cap" do
+      counting = CountingIO.new(16 * 1024 * 1024, 0xff_u8)
+      assert_raises_message(Age::Error, "header too large") { Age::Format.read_header(counting) }
+      assert counting.consumed <= Age::Format::MAX_HEADER_SIZE + 1
+    end
+
+    it "accepts a header of exactly MAX_HEADER_SIZE and rejects one byte more" do
+      footer = "--- #{Age::Format.b64_encode(Bytes.new(32, 0x01_u8))}\n"
+      prefix = "age-encryption.org/v1\n-> X25519 "
+      fill = Age::Format::MAX_HEADER_SIZE - prefix.bytesize - 1 - footer.bytesize
+      exact = prefix + "a" * fill + "\n" + footer
+      assert_equal Age::Format::MAX_HEADER_SIZE, exact.bytesize
+
+      io = IO::Memory.new(exact + "PAYLOAD")
+      stanzas, _, _ = Age::Format.read_header(io)
+      assert_equal 1, stanzas.size
+      assert_equal "PAYLOAD", io.gets_to_end
+
+      assert_raises_message(Age::Error, "header too large") do
+        Age::Format.read_header(IO::Memory.new(prefix + "a" * (fill + 1) + "\n" + footer))
       end
     end
   end

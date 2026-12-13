@@ -183,15 +183,34 @@ module Age
     # Reads and parses an age header from a stream, leaving the payload in io.
     # Returns {stanzas, mac_bytes, header_for_mac_string}.
     def self.read_header(io : IO) : {Array(Stanza), Bytes, String}
+      # Works on bytes, one at a time, so memory and consumption are capped at
+      # MAX_HEADER_SIZE + 1 bytes however the stream is shaped (IO#gets would
+      # buffer a whole newline-free line before any size check).
       header = IO::Memory.new(256)
+      line_start = 0
       loop do
-        line = io.gets('\n', chomp: false)
-        raise Age::Error.new("Invalid age file: no '---' footer found") if line.nil?
-        header << line
-        raise Age::Error.new("Invalid age file: header too large") if header.size > MAX_HEADER_SIZE
-        break if line.starts_with?("--- ")
+        byte = io.read_byte
+        if byte.nil?
+          # A final line without a newline can still be the footer.
+          break if footer_line?(header, line_start)
+          raise Age::Error.new("Invalid age file: no '---' footer found")
+        end
+        raise Age::Error.new("Invalid age file: header too large") if header.size >= MAX_HEADER_SIZE
+        header.write_byte byte
+        if byte == 0x0a_u8
+          break if footer_line?(header, line_start)
+          line_start = header.size.to_i
+        end
       end
       parse_header(header.to_s)
+    end
+
+    # True when the line starting at line_start begins with "--- ".
+    private def self.footer_line?(header : IO::Memory, line_start : Int32) : Bool
+      buf = header.to_slice
+      buf.size - line_start >= 4 &&
+        buf[line_start] == 45_u8 && buf[line_start + 1] == 45_u8 &&
+        buf[line_start + 2] == 45_u8 && buf[line_start + 3] == 32_u8
     end
 
     # Encodes body bytes in 48-byte chunks (= 64 base64 chars/line).
