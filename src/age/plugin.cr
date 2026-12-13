@@ -416,19 +416,28 @@ module Age
         Error.new("#{message}#{exit_detail(status)}#{stderr_suffix(stderr)}")
       end
 
+      # Reads to EOF so a chatty plugin never blocks on a full pipe, but keeps
+      # only the last STDERR_LIMIT bytes (a ring buffer, so memory stays fixed).
       private def drain_stderr(io : IO) : String
-        sink = IO::Memory.new
-        buffer = Bytes.new(4096)
+        ring = Bytes.new(STDERR_LIMIT)
+        chunk = Bytes.new(4096)
+        total = 0_u64
         begin
-          until sink.size >= STDERR_LIMIT
-            read = io.read(buffer)
+          loop do
+            read = io.read(chunk)
             break if read == 0
-            sink.write(buffer[0, read])
+            read.times do |i|
+              ring[(total % STDERR_LIMIT).to_i] = chunk[i]
+              total &+= 1
+            end
           end
         rescue IO::Error
           # The pipe was closed under us while draining; keep what we have.
         end
-        String.new(sink.to_slice).scrub
+        kept = Math.min(total, STDERR_LIMIT.to_u64).to_i
+        start = total > STDERR_LIMIT ? (total % STDERR_LIMIT).to_i : 0
+        tail = Bytes.new(kept) { |i| ring[(start + i) % STDERR_LIMIT] }
+        String.new(tail).scrub
       end
 
       private def exit_detail(status : Process::Status) : String

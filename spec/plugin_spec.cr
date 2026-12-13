@@ -35,6 +35,7 @@ private def write_stub(
   reply : Bytes,
   exit_code : Int32 = 0,
   stderr_text : String = "",
+  stderr_first : String = "",
 ) : {String, String}
   reply_path = File.join(dir, "#{name}.reply")
   capture_path = File.join(dir, "#{name}.capture")
@@ -43,6 +44,7 @@ private def write_stub(
   File.write(script_path, <<-SH)
     #!/bin/sh
     : > '#{capture_path}'
+    #{stderr_first}
     cat '#{reply_path}'
     cat > '#{capture_path}'
     echo '#{stderr_text}' >&2
@@ -85,6 +87,24 @@ end
 
 private def stanza(type : String, args : Array(String), body : Bytes) : Age::Plugin::Message
   Age::Plugin::Message.new("recipient-stanza", ["0", type] + args, body)
+end
+
+# Runs the block in a fiber and flunks instead of hanging the suite if it does
+# not finish within `seconds` (a hung fiber is abandoned, not killed).
+private def within_timeout(seconds : Time::Span = 20.seconds, &block : -> T) : T forall T
+  done = Channel(T | Exception).new(1)
+  spawn do
+    done.send(block.call)
+  rescue ex
+    done.send(ex)
+  end
+  select
+  when result = done.receive
+    raise result if result.is_a?(Exception)
+    result.as(T)
+  when timeout(seconds)
+    raise "timed out after #{seconds}"
+  end
 end
 
 private def with_stub_dir(& : String -> T) : T forall T
@@ -349,6 +369,38 @@ describe Age::Plugin do
         ex = assert_raises(Age::Error) { recipient.wrap(FILE_KEY) }
         assert ex.message.to_s.includes?("3"), ex.message.to_s
         assert ex.message.to_s.includes?("boom"), ex.message.to_s
+      end
+    end
+
+    it "survives a plugin that writes 1 MiB to stderr and succeeds" do
+      skip "sh not installed" unless SH
+      with_stub_dir do |dir|
+        expected = Age::Format::Stanza.new("X25519", ["abc"], Bytes.new(32, 3_u8))
+        script, _ = write_stub(dir, "plugin", reply(stanza("X25519", ["abc"], expected.body)),
+          stderr_first: "head -c 1048576 /dev/zero | tr '\\0' 'x' >&2")
+        recipient = Age::Plugin::Recipient.new([script], "age1plugin1test")
+
+        result = within_timeout { recipient.wrap(FILE_KEY) }
+        assert_equal expected, result
+      end
+    end
+
+    it "reports the tail, not the head, of a flood of stderr" do
+      skip "sh not installed" unless SH
+      with_stub_dir do |dir|
+        script, _ = write_stub(dir, "plugin", reply(Age::Plugin::Message.new("done")),
+          exit_code: 3, stderr_first: "echo HEADMARK >&2; head -c 1048576 /dev/zero | tr '\\0' 'x' >&2",
+          stderr_text: "TAILMARK")
+        recipient = Age::Plugin::Recipient.new(script, "age1plugin1test")
+
+        message = within_timeout do
+          recipient.wrap(FILE_KEY)
+          "no error"
+        rescue ex : Age::Error
+          ex.message.to_s
+        end
+        assert message.includes?("TAILMARK"), message
+        refute message.includes?("HEADMARK"), message
       end
     end
 
