@@ -228,9 +228,11 @@ module Age
           ensure
             Secure.zeroize(wrap_key)
           end
+        rescue ex : LowOrderError
+          # Go's X25519 unwrap returns a hard error here, not ErrIncorrectIdentity.
+          raise ex
         rescue Error
-          # Wrong recipient, or a low-order ephemeral key: a later stanza may
-          # still be ours.
+          # Wrong recipient: a later stanza may still be ours.
           next
         end
       end

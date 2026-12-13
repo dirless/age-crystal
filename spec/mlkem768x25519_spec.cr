@@ -249,6 +249,22 @@ describe "mlkem768x25519 headers" do
     assert_equal "mixed header", Age.decrypt_string(io.to_slice, identity)
   end
 
+  it "treats a low-order ct_X as a hard error, like Go, even before a valid stanza" do
+    identity, recipient = mlkem_keypair
+    file_key = Random::Secure.random_bytes(Age::FILE_KEY_SIZE)
+    good = recipient.wrap(file_key)
+    enc = Age::Format.b64_decode(good.args[0]).dup
+    enc[1088, 32].fill(0_u8) # all-zero X25519 ephemeral: low-order
+    bad = Age::Format::Stanza.new("mlkem768x25519", [Age::Format.b64_encode(enc)], good.body)
+
+    io = IO::Memory.new
+    io.write(Age::Format.write_header([bad, good], file_key).to_slice)
+    Age::Stream.encrypt(file_key, IO::Memory.new("hostile"), io)
+
+    assert_raises(Age::LowOrderError) { identity.unwrap([bad, good]) }
+    assert_raises(Age::Error) { Age.decrypt_string(io.to_slice, identity) }
+  end
+
   it "raises Age::Error for a truncated file" do
     identity, recipient = mlkem_keypair
     ciphertext = Age.encrypt("truncated", [recipient] of Age::Recipient)

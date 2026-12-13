@@ -513,6 +513,9 @@ module Age
 
           begin
             return unwrap_ed25519_body(ephemeral_public, stanza.body)
+          rescue ex : LowOrderError
+            # Go returns a hard error for a low-order share once the tag matched.
+            raise ex
           rescue Error
             # The tag matched but the ciphertext did not authenticate. Treat
             # the stanza as not ours so a later one still gets a chance, the

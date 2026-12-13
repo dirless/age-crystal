@@ -26,6 +26,11 @@ require "./mlkem768x25519"
 module Age
   class Error < Exception; end
 
+  # An X25519 operation hit a low-order point (all-zero shared secret). Still an
+  # Age::Error, but identities must not treat it as "wrong recipient": Go's
+  # age aborts decryption on it instead of trying the next stanza.
+  class LowOrderError < Error; end
+
   X25519_INFO     = "age-encryption.org/v1/X25519"
   HEADER_MAC_INFO = "header"
   FILE_KEY_SIZE   = 16

@@ -141,9 +141,11 @@ module Age
 
         begin
           return HPKE::XWingSuite.open(enc, expanded_key, MLKEM768X25519_INFO.to_slice, Bytes.new(0), stanza.body)
+        rescue ex : LowOrderError
+          # Go's HPKE NewRecipient fails hard on a low-order X25519 half.
+          raise ex
         rescue Error
-          # Wrong recipient, or a ciphertext this key cannot decapsulate: a
-          # later stanza may still be ours.
+          # Wrong recipient (AEAD failure): a later stanza may still be ours.
           next
         end
       end

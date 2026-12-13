@@ -143,6 +143,33 @@ describe Age::X25519Identity do
       assert_nil identity.unwrap([] of Age::Format::Stanza)
     end
 
+    it "treats a low-order ephemeral share as a hard error, not a wrong recipient" do
+      keypair = Age.keygen
+      identity = Age::X25519Identity.new(keypair.secret_key)
+      file_key = Random::Secure.random_bytes(Age::FILE_KEY_SIZE)
+      good = Age::X25519Recipient.new(keypair.public_key).wrap(file_key)
+      bad = Age::Format::Stanza.new("X25519", [Age::Format.b64_encode(Bytes.new(32))], good.body)
+
+      assert_raises(Age::LowOrderError) { identity.unwrap([bad, good]) }
+
+      io = IO::Memory.new
+      io.write(Age::Format.write_header([bad, good], file_key).to_slice)
+      Age::Stream.encrypt(file_key, IO::Memory.new("hostile"), io)
+      assert_raises(Age::Error) { Age.decrypt_string(io.to_slice, keypair) }
+    end
+
+    it "still skips a well-formed stanza for another key ahead of a valid one" do
+      keypair = Age.keygen
+      identity = Age::X25519Identity.new(keypair.secret_key)
+      file_key = Random::Secure.random_bytes(Age::FILE_KEY_SIZE)
+      other = Age::X25519Recipient.new(Age.keygen.public_key).wrap(file_key)
+      good = Age::X25519Recipient.new(keypair.public_key).wrap(file_key)
+
+      unwrapped = identity.unwrap([other, good])
+      flunk "valid stanza after a stranger's was not found" if unwrapped.nil?
+      assert_equal file_key.hexstring, unwrapped.hexstring
+    end
+
     it "raises when an X25519 stanza has the wrong number of arguments" do
       keypair = Age.keygen
       identity = Age::X25519Identity.new(keypair.secret_key)

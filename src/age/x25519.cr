@@ -422,7 +422,7 @@ module Age
       # byte sits, then branch once.
       acc = 0_u8
       result.each { |b| acc |= b }
-      raise Age::Error.new("X25519 produced all-zero shared secret (low-order point)") if acc == 0
+      raise Age::LowOrderError.new("X25519 produced all-zero shared secret (low-order point)") if acc == 0
       result
     end
   end
