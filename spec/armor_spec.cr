@@ -52,6 +52,15 @@ end
 
 describe Age::Armor do
   describe ".encode" do
+    it "estimates the armored size in Int64 without overflowing near 2 GiB" do
+      assert_equal 2048_i64, Age::Armor.encoded_size_estimate(0)
+      big = Age::Armor.encoded_size_estimate(Int32::MAX)
+      assert_equal Int32::MAX.to_i64 * 4 // 3 * 65 // 64 + 2048, big
+      assert big > Int32::MAX
+      assert_equal 536_870_912_i64 * 4 // 3 * 65 // 64 + 2048, Age::Armor.encoded_size_estimate(536_870_912)
+      assert_raises(Age::Error) { Age.buffer_capacity(big) }
+    end
+
     it "wraps the body in the armor markers" do
       armored = String.new(Age::Armor.encode("hello".to_slice))
       lines = armored.lines(chomp: true)

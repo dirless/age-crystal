@@ -80,7 +80,7 @@ module Age
 
   # Encrypts to any mix of recipient types, including passphrase recipients.
   def self.encrypt(data : Bytes, recipients : Enumerable(Recipient), armor : Bool = false) : Bytes
-    output = IO::Memory.new(armor ? data.size * 4 // 3 * 65 // 64 + 2048 : Stream.sealed_size(data.size) + 1024)
+    output = IO::Memory.new(buffer_capacity(armor ? Armor.encoded_size_estimate(data.size) : Stream.sealed_size(data.size) + 1024))
     encrypt(IO::Memory.new(data), output, recipients, armor: armor)
     output.to_slice
   end

@@ -28,11 +28,16 @@ module Age
       writer.finish
     end
 
+    # Upper estimate of the armored text size for `size` input bytes, in Int64.
+    def self.encoded_size_estimate(size : Int) : Int64
+      size.to_i64 * 4 // 3 * 65 // 64 + 2048
+    end
+
     def self.encode(data : Bytes) : Bytes
       # Every line is 64 columns plus its newline, so the text is 65/64 of the
       # base64 length. Underestimating here makes IO::Memory double once and
       # copy the whole output.
-      output = IO::Memory.new(data.size * 4 // 3 * 65 // 64 + 2048)
+      output = IO::Memory.new(Age.buffer_capacity(encoded_size_estimate(data.size)))
       encode(IO::Memory.new(data), output)
       output.to_slice
     end
@@ -95,7 +100,7 @@ module Age
         end
 
         # Whole lines are encoded straight out of the caller's slice.
-        while offset + CHUNK_SIZE <= slice.size
+        while slice.size - offset >= CHUNK_SIZE
           encode_line(slice[offset, CHUNK_SIZE])
           offset += CHUNK_SIZE
         end

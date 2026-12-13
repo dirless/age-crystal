@@ -1,6 +1,16 @@
 require "./secure"
 
 module Age
+  # :nodoc:
+  # Capacity for an in-memory buffer that will hold `size` bytes. A Bytes or
+  # IO::Memory cannot exceed Int32::MAX, so a larger result is an Age::Error
+  # instead of an Int32 overflow. Callers stream through the IO overloads for
+  # payloads of that size.
+  def self.buffer_capacity(size : Int) : Int32
+    raise Error.new("Data too large to hold in memory (#{size} bytes); use the IO overloads") if size > Int32::MAX
+    size.to_i32
+  end
+
   # STREAM construction as used by the age encryption format.
   # Splits plaintext into 64 KiB chunks, each encrypted with ChaCha20-Poly1305.
   # The 12-byte per-chunk nonce is: 11-byte big-endian counter || last_flag (0x00 or 0x01).
@@ -13,13 +23,16 @@ module Age
     NONCE_SIZE        = 16
 
     # Size of the payload this module produces for a plaintext of that size.
-    def self.sealed_size(plaintext_size : Int) : Int32
-      full_chunks = plaintext_size == 0 ? 0 : (plaintext_size - 1) // CHUNK_SIZE
-      NONCE_SIZE + (full_chunks + 1) * ChaCha20Poly1305::TAG_SIZE + plaintext_size
+    # Computed in Int64 so sizes near 2 GiB cannot overflow; callers that must
+    # allocate a Bytes use `Age.buffer_capacity` to bound it.
+    def self.sealed_size(plaintext_size : Int) : Int64
+      size = plaintext_size.to_i64
+      full_chunks = size == 0 ? 0_i64 : (size - 1) // CHUNK_SIZE
+      NONCE_SIZE.to_i64 + (full_chunks + 1) * ChaCha20Poly1305::TAG_SIZE + size
     end
 
     def self.encrypt(file_key : Bytes, plaintext : Bytes) : Bytes
-      output = IO::Memory.new(sealed_size(plaintext.size))
+      output = IO::Memory.new(Age.buffer_capacity(sealed_size(plaintext.size)))
       encrypt(file_key, IO::Memory.new(plaintext), output)
       output.to_slice
     end

@@ -89,7 +89,7 @@ module Age
           @buffered_bytes = 0
         end
 
-        while off + BLOCK_SIZE <= len
+        while len - off >= BLOCK_SIZE
           absorb_full_block(ptr + off)
           off += BLOCK_SIZE
         end
@@ -285,6 +285,7 @@ module Age
 
     # Encrypt plaintext. Returns ciphertext || 16-byte Poly1305 tag.
     def self.encrypt(key : Bytes, nonce : Bytes, plaintext : Bytes) : Bytes
+      raise Age::Error.new("Plaintext too large for ChaCha20-Poly1305") if plaintext.size > Int32::MAX - TAG_SIZE
       sealed = Bytes.new(plaintext.size + TAG_SIZE)
       encrypt(key, nonce, plaintext, sealed)
       sealed
@@ -295,7 +296,7 @@ module Age
     def self.encrypt(key : Bytes, nonce : Bytes, plaintext : Bytes, dst : Bytes) : Nil
       check_params(key, nonce)
       ct_len = plaintext.size
-      raise Age::Error.new("Output buffer too small for ChaCha20-Poly1305 ciphertext") if dst.size < ct_len + TAG_SIZE
+      raise Age::Error.new("Output buffer too small for ChaCha20-Poly1305 ciphertext") if dst.size.to_i64 < ct_len.to_i64 + TAG_SIZE
 
       state = state_words(key, nonce)
 
@@ -466,7 +467,7 @@ module Age
       ctr = counter
       off = 0
 
-      while off + BLOCK_SIZE <= len
+      while len - off >= BLOCK_SIZE
         chacha20_block(kw, ctr, ks_ptr)
         k = 0
         while k < BLOCK_SIZE
@@ -480,7 +481,7 @@ module Age
       if off < len
         chacha20_block(kw, ctr, ks_ptr)
         k = 0
-        while off + k < len
+        while k < len - off
           out[off + k] = src[off + k] ^ ks_ptr[k]
           k &+= 1
         end

@@ -47,6 +47,20 @@ describe Age::Stream do
       assert_equal 16 + 2 * 16 + 64 * 1024 + 1, Age::Stream.sealed_size(64 * 1024 + 1)
     end
 
+    it "computes the sealed size in Int64 near the 2 GiB boundary" do
+      size = 2_147_483_647_i64
+      chunks = (size - 1) // (64 * 1024) + 1
+      assert_equal 16_i64 + chunks * 16 + size, Age::Stream.sealed_size(size)
+      assert_equal 16_i64 + chunks * 16 + size, Age::Stream.sealed_size(Int32::MAX)
+      assert Age::Stream.sealed_size(Int32::MAX) > Int32::MAX
+    end
+
+    it "bounds buffer capacity at Int32::MAX" do
+      assert_equal Int32::MAX, Age.buffer_capacity(Int32::MAX.to_i64)
+      assert_raises(Age::Error) { Age.buffer_capacity(Int32::MAX.to_i64 + 1) }
+      assert_raises(Age::Error) { Age.buffer_capacity(Age::Stream.sealed_size(Int32::MAX)) }
+    end
+
     it "rejects a corrupted chunk" do
       sealed = Age::Stream.encrypt(FILE_KEY, Bytes.new(200_000))
       corrupted = sealed.dup
