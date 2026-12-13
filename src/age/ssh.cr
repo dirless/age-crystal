@@ -101,7 +101,7 @@ module Age
       end
 
       validate(wire)
-      wire
+      type == RSA_TYPE ? canonical_rsa_wire(wire) : wire
     end
 
     # Rejects a key whose body does not match its declared type.
@@ -157,8 +157,39 @@ module Age
       raise Error.new("SSH public key is not an RSA key") unless type == RSA_TYPE
 
       exponent, rest = read_mpint(rest, 0)
-      modulus, _ = read_mpint(rest, 0)
+      modulus, rest = read_mpint(rest, 0)
+      raise Error.new("Trailing data in ssh-rsa public key") unless rest.empty?
       {modulus, exponent}
+    end
+
+    # Re-encodes an ssh-rsa wire key the way Go's `Marshal` does (minimal
+    # mpints). age hashes that canonical form for the stanza tag, so a key
+    # with redundant leading zeros must tag identically to its canonical twin.
+    def self.canonical_rsa_wire(wire : Bytes) : Bytes
+      modulus, exponent = parse_rsa(wire)
+      io = IO::Memory.new
+      write_string(io, RSA_TYPE.to_slice)
+      write_string(io, canonical_mpint(exponent))
+      write_string(io, canonical_mpint(modulus))
+      io.to_slice
+    end
+
+    private def self.canonical_mpint(value : Bytes) : Bytes
+      start = 0
+      while start < value.size && value[start] == 0_u8
+        start += 1
+      end
+      raise Error.new("Invalid SSH mpint: zero") if start == value.size
+      magnitude = value[start, value.size - start]
+      return magnitude unless magnitude[0] & 0x80_u8 != 0
+      padded = Bytes.new(magnitude.size + 1)
+      magnitude.copy_to(padded + 1)
+      padded
+    end
+
+    private def self.write_string(io : IO, bytes : Bytes) : Nil
+      io.write_bytes(bytes.size.to_u32, IO::ByteFormat::BigEndian)
+      io.write(bytes)
     end
 
     # Converts an ssh-ed25519 public key wire encoding to the X25519 public key
@@ -382,7 +413,7 @@ module Age
       def initialize(private_key : String)
         parsed = SSH.parse_private_key(private_key)
         @type = parsed.type
-        @public_wire = parsed.public_wire
+        @public_wire = parsed.type == RSA_TYPE ? SSH.canonical_rsa_wire(parsed.public_wire) : parsed.public_wire
         @tag = SHA256.digest(@public_wire)[0, 4]
         @x25519_private = Bytes.empty
         @x25519_public = Bytes.empty

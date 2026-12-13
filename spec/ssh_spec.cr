@@ -156,6 +156,34 @@ private def with_ssh_keygen(type : String, bits : Int32?, passphrase : String, &
   end
 end
 
+RSA_MODULUS_BODY = Bytes.new(256) { |i| i.zero? ? 0xC1_u8 : ((i * 7 + 3) & 0xff).to_u8 }
+
+private def rsa_mpint(bytes : Bytes) : Bytes
+  io = IO::Memory.new
+  io.write_bytes(bytes.size.to_u32, IO::ByteFormat::BigEndian)
+  io.write(bytes)
+  io.to_slice
+end
+
+private def rsa_wire(e : Bytes, n : Bytes, tail : Bytes = Bytes.empty) : Bytes
+  io = IO::Memory.new
+  io.write(rsa_mpint("ssh-rsa".to_slice))
+  io.write(rsa_mpint(e))
+  io.write(rsa_mpint(n))
+  io.write(tail)
+  io.to_slice
+end
+
+private def rsa_line(body : Bytes) : String
+  "ssh-rsa #{Base64.strict_encode(body)}"
+end
+
+private def zero_padded(bytes : Bytes, zeros : Int32) : Bytes
+  result = Bytes.new(bytes.size + zeros)
+  bytes.copy_to(result + zeros)
+  result
+end
+
 describe Age::SSH do
   describe ".ed25519_to_x25519" do
     it "maps the Ed25519 base point to the X25519 base point" do
@@ -487,6 +515,32 @@ describe Age::SSH do
         error = assert_raises(Age::Error) { Age::SSH::Identity.new(File.read(path)) }
         assert_match(/too small/, error.message.to_s)
       end
+    end
+  end
+
+  describe ".parse_public_key for ssh-rsa" do
+    it "keeps a canonical key's wire bytes unchanged" do
+      canonical = rsa_wire(Bytes[1, 0, 1], zero_padded(RSA_MODULUS_BODY, 1))
+      assert_equal canonical, Age::SSH.parse_public_key(rsa_line(canonical))
+    end
+
+    it "rejects trailing data after the modulus" do
+      assert_raises(Age::Error) do
+        Age::SSH.parse_public_key(rsa_line(rsa_wire(Bytes[1, 0, 1], zero_padded(RSA_MODULUS_BODY, 1), Bytes[0, 0])))
+      end
+    end
+
+    it "re-serialises redundant leading zeros so the tag matches the canonical key" do
+      canonical = rsa_wire(Bytes[1, 0, 1], zero_padded(RSA_MODULUS_BODY, 1))
+      padded = rsa_wire(Bytes[0, 0, 1, 0, 1], zero_padded(RSA_MODULUS_BODY, 3))
+      parsed = Age::SSH.parse_public_key(rsa_line(padded))
+      assert_equal canonical, parsed
+      assert_equal Age::SSH.tag(canonical), Age::SSH.tag(parsed)
+    end
+
+    it "rejects a zero or negative modulus" do
+      assert_raises(Age::Error) { Age::SSH.parse_public_key(rsa_line(rsa_wire(Bytes[1, 0, 1], Bytes.empty))) }
+      assert_raises(Age::Error) { Age::SSH.parse_public_key(rsa_line(rsa_wire(Bytes[1, 0, 1], RSA_MODULUS_BODY))) }
     end
   end
 
