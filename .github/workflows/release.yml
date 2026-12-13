@@ -1,26 +1,57 @@
 name: Release
 
+# A v* tag publishes only after the tag matches shard.yml, the per-push CI
+# (lint, spec, constant-time, live-CLI interop with AGE_REQUIRE_CLI=1) passes,
+# and the nightly checks (AGE_SLOW_TESTS vectors, 20,000-input fuzz run,
+# volatile-memset IR check, and the bench budget when AGE_BENCH_MAX_US is set)
+# pass. Both are reused through workflow_call, so the pinned age version and
+# SHA-256 live only in ci.yml.
 on:
   push:
     tags:
       - "v*"
 
+permissions:
+  contents: read
+
 jobs:
+  verify-tag:
+    name: Tag matches shard.yml
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Compare tag with shard.yml version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version:[[:space:]]*//p' shard.yml | head -n 1 | tr -d '"' | tr -d "'" | tr -d '[:space:]')
+          if [ -z "$version" ]; then
+            echo "could not read version from shard.yml"; exit 1
+          fi
+          if [ "$TAG" != "v$version" ]; then
+            echo "tag $TAG does not match shard.yml version $version (expected v$version)"; exit 1
+          fi
+
+  ci:
+    name: CI checks
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  nightly:
+    name: Pre-release slow checks
+    uses: ./.github/workflows/nightly.yml
+    permissions:
+      contents: read
+
   release:
     name: Create release
+    needs: [verify-tag, ci, nightly]
     runs-on: ubuntu-latest
     permissions:
       contents: write
-
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
-        with:
-          crystal: latest
-
-      - run: shards install
-      - run: crystal spec
 
       - name: Create release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3

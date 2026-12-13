@@ -5,6 +5,12 @@ on:
     branches: [master, main]
   pull_request:
     branches: [master, main]
+  # Called by release.yml so a tag cannot publish unless lint, spec,
+  # constant-time and the pinned live-CLI interop job all pass.
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   lint:
