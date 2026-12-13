@@ -11,6 +11,7 @@
 # never materialised.
 
 require "./constant_time"
+require "./secure"
 
 module Age
   # Poly1305 one-time MAC (RFC 8439 §2.5).
@@ -26,8 +27,12 @@ module Age
     def self.mac(key : Bytes, msg : Bytes) : Bytes
       tag = Bytes.new(TAG_SIZE)
       state = State.new(key)
-      state.update(msg)
-      state.final(tag)
+      begin
+        state.update(msg)
+        state.final(tag)
+      ensure
+        state.wipe
+      end
       tag
     end
 
@@ -35,6 +40,13 @@ module Age
     # `final`. Any number of `update` calls is allowed; full blocks are absorbed
     # where they lie in the caller's slice and a trailing partial block is buffered
     # until more data arrives.
+    #
+    # This is a struct on purpose: it lives on the caller's stack, so the AEAD hot
+    # path (one State per 64 KiB chunk) allocates nothing. The price is value
+    # semantics. Assigning a State, storing it in another object, or passing it to
+    # a method that does not take it by reference copies the accumulator, and the
+    # copy then diverges silently (a wrong tag, no error). Keep it in one local
+    # variable and call `update`, `final` and `wipe` on that variable only.
     struct State
       @r : StaticArray(UInt64, 5)
       @s : StaticArray(UInt32, 4)
@@ -99,6 +111,19 @@ module Age
           @buffered.to_unsafe.copy_from(ptr + off, rest)
           @buffered_bytes = rest
         end
+      end
+
+      # Overwrites the one-time key halves (r, s), the accumulator and the buffered
+      # partial block with zeros. Call it in an `ensure` on the variable that holds
+      # the State, never on a copy: a copy's wipe leaves the original intact. The
+      # State is not usable afterwards (`final` yields an all-zero tag). Idempotent
+      # and allocation free.
+      def wipe : Nil
+        Secure.zeroize(@r.to_slice)
+        Secure.zeroize(@s.to_slice)
+        Secure.zeroize(@h.to_slice)
+        Secure.zeroize(@buffered.to_slice)
+        @buffered_bytes = 0
       end
 
       # Writes the 16-byte tag into dst, absorbing any buffered tail first.
@@ -302,10 +327,16 @@ module Age
 
       # Counter 0 seeds the Poly1305 one-time key; payload bytes start at counter 1.
       block0 = uninitialized UInt8[BLOCK_SIZE]
-      chacha20_block(state, 0_u32, block0.to_unsafe)
+      begin
+        chacha20_block(state, 0_u32, block0.to_unsafe)
 
-      chacha20_xor(state, 1_u32, plaintext, 0, dst, 0, ct_len)
-      aead_tag(block0.to_unsafe, dst, ct_len, dst.to_unsafe + ct_len)
+        chacha20_xor(state, 1_u32, plaintext, 0, dst, 0, ct_len)
+        aead_tag(block0.to_unsafe, dst, ct_len, dst.to_unsafe + ct_len)
+      ensure
+        # block0 holds the Poly1305 one-time key and state the cipher key.
+        Secure.zeroize(block0.to_slice)
+        Secure.zeroize(state.to_slice)
+      end
     end
 
     # Decrypt ciphertext || 16-byte tag. Returns plaintext or raises Age::Error.
@@ -330,16 +361,21 @@ module Age
       state = state_words(key, nonce)
 
       block0 = uninitialized UInt8[BLOCK_SIZE]
-      chacha20_block(state, 0_u32, block0.to_unsafe)
+      begin
+        chacha20_block(state, 0_u32, block0.to_unsafe)
 
-      expected = uninitialized UInt8[TAG_SIZE]
-      aead_tag(block0.to_unsafe, sealed, ct_len, expected.to_unsafe)
-      tag = Slice.new(sealed.to_unsafe + ct_len, TAG_SIZE)
-      unless Age::ConstantTime.eq(Slice.new(expected.to_unsafe, TAG_SIZE), tag)
-        raise Age::Error.new("Decryption failed: authentication tag mismatch")
+        expected = uninitialized UInt8[TAG_SIZE]
+        aead_tag(block0.to_unsafe, sealed, ct_len, expected.to_unsafe)
+        tag = Slice.new(sealed.to_unsafe + ct_len, TAG_SIZE)
+        unless Age::ConstantTime.eq(Slice.new(expected.to_unsafe, TAG_SIZE), tag)
+          raise Age::Error.new("Decryption failed: authentication tag mismatch")
+        end
+
+        chacha20_xor(state, 1_u32, sealed, 0, dst, 0, ct_len)
+      ensure
+        Secure.zeroize(block0.to_slice)
+        Secure.zeroize(state.to_slice)
       end
-
-      chacha20_xor(state, 1_u32, sealed, 0, dst, 0, ct_len)
     end
 
     # ==================== AEAD framing ====================
@@ -350,16 +386,20 @@ module Age
     # the two length words go through a 32-byte stack buffer at the end.
     private def self.aead_tag(mac_key : Pointer(UInt8), ciphertext : Bytes, ct_len : Int, tag : Pointer(UInt8)) : Nil
       mac = Poly1305::State.new(Slice.new(mac_key, Poly1305::KEY_SIZE))
-      mac.update(Slice.new(ciphertext.to_unsafe, ct_len))
+      begin
+        mac.update(Slice.new(ciphertext.to_unsafe, ct_len))
 
-      tail = uninitialized UInt8[32]
-      pad = (Poly1305::BLOCK_SIZE - ct_len % Poly1305::BLOCK_SIZE) % Poly1305::BLOCK_SIZE
-      tp = tail.to_unsafe
-      tp.clear(pad + 8) # pad16(ciphertext), then the eight zero bytes of LE64(0)
-      len64 = ct_len.to_u64
-      8.times { |i| tp[pad + 8 + i] = (len64 >> (i * 8)).to_u8! }
-      mac.update(Slice.new(tp, pad + 16))
-      mac.final(Slice.new(tag, Poly1305::TAG_SIZE))
+        tail = uninitialized UInt8[32]
+        pad = (Poly1305::BLOCK_SIZE - ct_len % Poly1305::BLOCK_SIZE) % Poly1305::BLOCK_SIZE
+        tp = tail.to_unsafe
+        tp.clear(pad + 8) # pad16(ciphertext), then the eight zero bytes of LE64(0)
+        len64 = ct_len.to_u64
+        8.times { |i| tp[pad + 8 + i] = (len64 >> (i * 8)).to_u8! }
+        mac.update(Slice.new(tp, pad + 16))
+        mac.final(Slice.new(tag, Poly1305::TAG_SIZE))
+      ensure
+        mac.wipe
+      end
     end
 
     # ==================== ChaCha20 ====================

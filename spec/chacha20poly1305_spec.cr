@@ -112,6 +112,19 @@ describe Age::ChaCha20Poly1305 do
       end
     end
 
+    it "wipe clears the key, accumulator and buffered block" do
+      real = Age::Poly1305.mac(POLY_KEY, POLY_MESSAGE.to_slice)
+      state = Age::Poly1305::State.new(POLY_KEY)
+      state.update(POLY_MESSAGE.to_slice)
+      state.wipe
+      tag = Bytes.new(16, 0xff_u8)
+      state.final(tag)
+
+      refute_equal real, tag
+      assert_equal Bytes.new(16), tag
+      state.wipe # idempotent
+    end
+
     it "rejects a Poly1305 output buffer that cannot hold the tag" do
       state = Age::Poly1305::State.new(POLY_KEY)
       state.update(POLY_MESSAGE.to_slice)
