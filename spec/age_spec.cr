@@ -281,6 +281,33 @@ describe Age do
         Age.encrypt("payload", recipients)
       end
     end
+
+    it "rejects a passthrough scrypt stanza next to an X25519 recipient" do
+      scrypt = Age::StanzaRecipient.new("scrypt", [Age::Format.b64_encode(Bytes.new(16)), "10"], Bytes.new(32))
+      recipients = [scrypt, Age::X25519Recipient.new(Age.keygen.public_key)] of Age::Recipient
+
+      assert_raises_message(Age::Error, "only stanza") do
+        Age.encrypt("payload", recipients)
+      end
+    end
+
+    it "rejects two passthrough scrypt stanzas" do
+      scrypt = Age::StanzaRecipient.new("scrypt", [Age::Format.b64_encode(Bytes.new(16)), "10"], Bytes.new(32))
+
+      assert_raises_message(Age::Error, "only stanza") do
+        Age.encrypt("payload", [scrypt, scrypt] of Age::Recipient)
+      end
+    end
+
+    it "allows a single passthrough scrypt stanza" do
+      file_key = Bytes.new(Age::FILE_KEY_SIZE)
+      wrapped = Age::ScryptRecipient.new("pass", 8).wrap(file_key)
+      passthrough = Age::StanzaRecipient.new(wrapped.type, wrapped.args, wrapped.body)
+
+      sealed = Age.encrypt("payload", passthrough)
+      stanzas, _, _ = Age::Format.read_header(IO::Memory.new(sealed))
+      assert_equal ["scrypt"], stanzas.map(&.type)
+    end
   end
 
   describe "key validation" do

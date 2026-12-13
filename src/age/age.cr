@@ -250,6 +250,11 @@ module Age
       # flat_map, not map: an age plugin may return several stanzas for one file
       # key, and every stanza it returns has to reach the header.
       stanzas = list.flat_map(&.wrap_all(file_key))
+      # Passthrough and plugin recipients do not report scrypt?, so check what
+      # they actually produced: an scrypt stanza must be alone in the header.
+      if stanzas.size > 1 && stanzas.any? { |stanza| stanza.type == "scrypt" }
+        raise Error.new("An scrypt stanza must be the only stanza in a header")
+      end
       output.write(Format.write_header(stanzas, file_key).to_slice)
       Stream.encrypt(file_key, input, output)
     ensure
