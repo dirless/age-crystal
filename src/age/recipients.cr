@@ -104,6 +104,15 @@ module Age
 
     @passphrase : Bytes
 
+    # The default inspect would print the passphrase bytes.
+    def inspect(io : IO) : Nil
+      io << "#<" << self.class.name << " (secret hidden)>"
+    end
+
+    def to_s(io : IO) : Nil
+      inspect(io)
+    end
+
     def initialize(passphrase : String, @log_n : Int32 = Scrypt::DEFAULT_LOG_N)
       raise ArgumentError.new("log_n must be at least 1") if @log_n < 1
       # One slice for the whole lifetime of the recipient: wrapping never copies
@@ -160,6 +169,16 @@ module Age
   # Returns nil when no stanza is addressed to this identity.
   abstract class Identity
     abstract def unwrap(stanzas : Array(Format::Stanza)) : Bytes?
+
+    # Identities hold secret key material, and the default inspect would print
+    # every instance variable.
+    def inspect(io : IO) : Nil
+      io << "#<" << self.class.name << " (secret hidden)>"
+    end
+
+    def to_s(io : IO) : Nil
+      inspect(io)
+    end
 
     # Message used when no stanza in the header belongs to this identity. The
     # X25519 wording predates the multi-type API and is kept so callers matching

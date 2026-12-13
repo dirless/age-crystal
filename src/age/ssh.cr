@@ -259,6 +259,15 @@ module Age
       getter prime_q : Bytes
       getter iqmp : Bytes
 
+      # The default inspect would print the seed and the RSA private parts.
+      def inspect(io : IO) : Nil
+        io << "#<" << self.class.name << " (secret hidden)>"
+      end
+
+      def to_s(io : IO) : Nil
+        inspect(io)
+      end
+
       def initialize(
         @type : String,
         @public_wire : Bytes,

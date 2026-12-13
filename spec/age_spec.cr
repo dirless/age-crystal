@@ -466,6 +466,56 @@ describe "key handling" do
     keypair = Age.keygen
     refute keypair.to_s.includes?(keypair.secret_key.value)
   end
+
+  describe "secret key redaction" do
+    it "redacts to_s, interpolation and inspect for x25519" do
+      keypair = Age.keygen
+      secret = keypair.secret_key
+      [secret.to_s, "#{secret}", secret.inspect, keypair.to_s].each do |text|
+        refute text.includes?(secret.value)
+        refute text.includes?(secret.value[-10..])
+      end
+      assert secret.to_s.includes?("REDACTED")
+    end
+
+    it "redacts to_s, interpolation and inspect for post-quantum" do
+      keypair = Age.keygen_pq
+      secret = keypair.secret_key
+      [secret.to_s, "#{secret}", secret.inspect, keypair.to_s].each do |text|
+        refute text.includes?(secret.value)
+        refute text.includes?(secret.value[-10..])
+      end
+      assert secret.to_s.includes?("REDACTED")
+    end
+
+    it "round-trips the value through keypair_from_secret for x25519" do
+      keypair = Age.keygen
+      recovered = Age.keypair_from_secret(keypair.secret_key.value)
+      assert_equal keypair.public_key.value, recovered.public_key.value
+      assert_equal keypair.secret_key.value, recovered.secret_key.value
+    end
+
+    it "round-trips the value through keypair_from_secret for post-quantum" do
+      keypair = Age.keygen_pq
+      recovered = Age.keypair_from_secret(keypair.secret_key.value)
+      assert_equal keypair.public_key.value, recovered.public_key.value
+      assert_equal keypair.secret_key.value, recovered.secret_key.value
+    end
+
+    it "keeps Keypair#to_s to the public key" do
+      keypair = Age.keygen
+      assert_equal "Age::Keypair(#{keypair.public_key.value})", keypair.to_s
+    end
+
+    it "does not print identity or passphrase secrets" do
+      keypair = Age.keygen
+      [Age::X25519Identity.new(keypair).inspect, Age::ScryptRecipient.new("hunter2hunter2").inspect,
+       Age::ScryptIdentity.new("hunter2hunter2").to_s].each do |text|
+        refute text.includes?("hunter2")
+        refute text.includes?(keypair.secret_key.value[-10..])
+      end
+    end
+  end
 end
 
 describe "streaming API" do

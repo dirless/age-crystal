@@ -34,7 +34,7 @@ require "age-crystal"
 # Generate a keypair
 keypair = Age.keygen
 puts keypair.public_key  # age1...
-puts keypair.secret_key  # AGE-SECRET-KEY-1...
+puts keypair.secret_key.value  # AGE-SECRET-KEY-1...
 
 # Encrypt
 ciphertext = Age.encrypt("hello world", keypair.public_key)
@@ -194,6 +194,14 @@ portable to other implementations. The older `Age::P256TagRecipient` and
 ### `Age.keygen`
 
 Returns a fresh `Age::Keypair` with a random X25519 keypair.
+
+`SecretKey#to_s` and `#inspect` are redacted on purpose, so `"#{keypair.secret_key}"`
+in a log line prints `AGE-SECRET-KEY-1...[REDACTED]`, not the key. Call `#value` to get
+the real string, for example to write it to a file:
+
+```crystal
+File.write("age.key", keypair.secret_key.value, perm: 0o600)
+```
 
 ### `Age.keygen_pq`
 

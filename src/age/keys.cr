@@ -19,6 +19,10 @@ module Age
   # Wraps a native age secret key string: AGE-SECRET-KEY-1... (X25519) or
   # AGE-SECRET-KEY-PQ-1... (post-quantum mlkem768x25519).
   # Compatible with the age CLI and filippo.io/age Go library.
+  #
+  # `#value` is the only way to get the real key string (to write it to a
+  # file, say). `#to_s` and `#inspect` are redacted on purpose, so a stray
+  # `"#{secret_key}"` in a log line cannot leak the key.
   struct SecretKey
     SECRET_KEY_PREFIX    = "AGE-SECRET-KEY-1"
     PQ_SECRET_KEY_PREFIX = "AGE-SECRET-KEY-PQ-1"
@@ -35,8 +39,10 @@ module Age
       @value.starts_with?(PQ_SECRET_KEY_PREFIX)
     end
 
-    def to_s(io : IO)
-      io << @value
+    # Redacted, like `#inspect`. Use `#value` for the real key string. The
+    # post-quantum prefix stays visible so the two kinds can be told apart.
+    def to_s(io : IO) : Nil
+      io << (post_quantum? ? "AGE-SECRET-KEY-PQ-1...[REDACTED]" : "AGE-SECRET-KEY-1...[REDACTED]")
     end
 
     # Redacted: the default inspect would print the key.

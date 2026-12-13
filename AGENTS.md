@@ -184,6 +184,7 @@ Adding a recipient type means adding a `Recipient`/`Identity` pair in `src/age/r
 - `Age.keypair_from_secret` recovers a public key from an existing identity; `Age.keygen` always creates a new one. Both go through `SecretKey#public_key`.
 - `Age.decrypt(bytes, identity : SecretKey)` derives the public key (one scalar multiplication) and delegates to the `Keypair` overload. Pass a cached `Keypair` when encrypting or decrypting many envelopes with the same identity; that is why the overload exists.
 - `Keypair` is a struct but carries a reference `IdentityCache` (post-quantum keys only; nil for X25519) holding one `MLKEM768X25519Identity`, so every copy shares one ML-KEM-768 seed expansion. `Keypair#identity` returns it; `identity_for(Keypair)` calls it. The cache is Mutex-guarded get-or-create (no benign race). `Keypair#==`/`hash` compare the two keys only, because the default struct `==` would compare the cache. A bare `SecretKey` has no cache, so `Age.decrypt(.., secret_key)` for a PQ key re-expands every call; hold a `Keypair` or an identity. Never print the cache.
+- `SecretKey#to_s` and `#inspect` are redacted (issue #51); `SecretKey#value` is the only way to get the real string, so serialisation code must call `.value`, never `to_s` or interpolation. Identity classes, `ScryptRecipient` and `SSH::PrivateKey` redact `inspect`/`to_s` too.
 - `Keypair#to_s` prints the public key only. Never put the secret key in `to_s`/`inspect` output.
 
 ## Crypto implementation notes
