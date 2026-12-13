@@ -98,6 +98,11 @@ module Age
     # Parses the header portion of an age file.
     # Returns {stanzas, mac_bytes, header_for_mac_string}.
     def self.parse_header(header : String) : {Array(Stanza), Bytes, String}
+      # String#lines(chomp: true) strips a trailing CR, which would drop that byte
+      # from the rebuilt MAC input below. age forbids CR anywhere in a header, so
+      # reject it up front; with LF-only input the rebuild is byte-exact.
+      reject_cr(header)
+
       lines = header.lines(chomp: true)
       raise Age::Error.new("Invalid age header: missing magic line") if lines.empty?
       raise Age::Error.new("Invalid age header: wrong magic '#{lines[0]}'") if lines[0] != MAGIC
@@ -139,6 +144,10 @@ module Age
       end
 
       {stanzas, mac, header_for_mac}
+    end
+
+    private def self.reject_cr(header : String) : Nil
+      raise Age::Error.new("Invalid age header: carriage return not allowed") if header.includes?('\r')
     end
 
     # Splits raw age file bytes into (header_string, body_bytes).

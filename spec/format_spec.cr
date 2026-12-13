@@ -256,6 +256,46 @@ describe Age::Format do
     end
   end
 
+  describe "CR in the header" do
+    KEYPAIR = Age.keygen
+    SEALED  = Age.encrypt("hello".to_slice, KEYPAIR.public_key)
+    HEADER  = Age::Format.split(SEALED)[0]
+    BODY    = SEALED[HEADER.bytesize, SEALED.size - HEADER.bytesize]
+    LINES   = HEADER.split('\n')
+
+    VARIANTS = {
+      "crlf"     => HEADER.gsub("\n", "\r\n"),
+      "stanza"   => ([LINES[0], LINES[1] + "\r"] + LINES[2..]).join("\n"),
+      "version"  => HEADER.sub("v1\n", "v1\r\n"),
+      "mid-line" => HEADER.sub("age-encryption.org/v1", "age-encryption.org\r/v1"),
+    }
+
+    it "rejects every CR variant in parse_header" do
+      VARIANTS.each_value { |bad| assert_raises(Age::Error) { Age::Format.parse_header(bad) } }
+    end
+
+    it "rejects every CR variant in read_header" do
+      VARIANTS.each_value do |bad|
+        assert_raises(Age::Error) { Age::Format.read_header(IO::Memory.new(bad.to_slice + BODY)) }
+      end
+    end
+
+    it "rejects every CR variant through Age.decrypt on Bytes" do
+      VARIANTS.each_value { |bad| assert_raises(Age::Error) { Age.decrypt(bad.to_slice + BODY, KEYPAIR) } }
+    end
+
+    it "rejects every CR variant through Age.decrypt on IO" do
+      VARIANTS.each_value do |bad|
+        sink = IO::Memory.new
+        assert_raises(Age::Error) { Age.decrypt(IO::Memory.new(bad.to_slice + BODY), sink, KEYPAIR) }
+      end
+    end
+
+    it "still decrypts the unmodified file" do
+      assert_equal "hello", String.new(Age.decrypt(SEALED, KEYPAIR))
+    end
+  end
+
   describe "MAC input reconstruction" do
     it "returns exactly the bytes write_header signed" do
       stanzas = [
