@@ -358,15 +358,18 @@ module Age
         else
           private_key, enc = Age::P256.generate_keypair_uncompressed
         end
-        raise Error.new("HPKE P-256 encapsulated key must be #{NENC} bytes") unless enc.size == NENC
-
-        dh = Age::P256.shared_secret(private_key, pk)
         begin
+          raise Error.new("HPKE P-256 encapsulated key must be #{NENC} bytes") unless enc.size == NENC
+
+          dh = Age::P256.shared_secret(private_key, pk)
           shared_secret = extract_and_expand(dh, HPKE.concat(enc, pk))
           {shared_secret, enc}
         ensure
           # Only wipe the ephemeral scalar when this call generated it; an
-          # explicitly supplied one belongs to the caller.
+          # explicitly supplied one belongs to the caller. dh is wiped again
+          # here (extract_and_expand already did on its own path) so a raise
+          # before or inside it cannot leave the ECDH secret behind.
+          Secure.zeroize(dh)
           Secure.zeroize(private_key) if generated
         end
       end
@@ -403,7 +406,8 @@ module Age
               # check is the same one P-256 applies to every scalar.
               return {candidate, Age::P256.public_from_private(candidate)}
             rescue Error
-              # Not a usable scalar: try the next candidate.
+              # Not a usable scalar: wipe it and try the next candidate.
+              Secure.zeroize(candidate)
             end
             counter += 1
           end

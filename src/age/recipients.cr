@@ -87,8 +87,8 @@ module Age
       raise ArgumentError.new("file key must be #{FILE_KEY_SIZE} bytes") unless file_key.size == FILE_KEY_SIZE
 
       ephemeral_private, ephemeral_public = X25519.generate_keypair
-      wrap_key = X25519Wrap.key(ephemeral_private, @public_key_bytes, ephemeral_public, @public_key_bytes)
       begin
+        wrap_key = X25519Wrap.key(ephemeral_private, @public_key_bytes, ephemeral_public, @public_key_bytes)
         body = ChaCha20Poly1305.encrypt(wrap_key, ZERO_WRAP_NONCE.to_slice, file_key)
         Format::Stanza.new(X25519_STANZA_TYPE, [Format.b64_encode(ephemeral_public)], body)
       ensure

@@ -31,8 +31,14 @@ module Age
       nil
     end
 
+    # A buffer that was never allocated has nothing to wipe. This lets an
+    # `ensure` name a local that is assigned inside the `begin` it guards, which
+    # Crystal types as nilable, so a raise before the assignment is still safe.
+    def self.zeroize(bytes : Nil) : Nil
+    end
+
     # Overwrites several slices, so one call can clear a group of related buffers.
-    def self.zeroize(*slices : Bytes) : Nil
+    def self.zeroize(*slices : Bytes?) : Nil
       slices.each { |slice| zeroize(slice) }
       nil
     end

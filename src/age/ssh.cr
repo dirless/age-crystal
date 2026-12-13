@@ -120,21 +120,20 @@ module Age
     private def self.wrap_ed25519(wire : Bytes, file_key : Bytes) : Format::Stanza
       u = ed25519_to_x25519(wire)
       ephem_private, ephem_public = X25519.generate_keypair
-
-      # The ssh stanza differs from the X25519 one in two ways: the shared
-      # secret is multiplied again by a key derived from the ssh public key
-      # (the "tweak"), and the HKDF salt uses the converted Montgomery key
-      # rather than the ssh wire encoding.
-      shared = X25519.shared_secret(ephem_private, u)
-      tweak = HKDF.sha256(Bytes.empty, wire, ED25519_INFO.to_slice, 32)
-      tweaked = X25519.shared_secret(tweak, shared)
-
-      salt = Bytes.new(ephem_public.size + u.size)
-      ephem_public.copy_to(salt)
-      u.copy_to(salt + ephem_public.size)
-      wrap_key = HKDF.sha256(tweaked, salt, ED25519_INFO.to_slice, 32)
-
       begin
+        # The ssh stanza differs from the X25519 one in two ways: the shared
+        # secret is multiplied again by a key derived from the ssh public key
+        # (the "tweak"), and the HKDF salt uses the converted Montgomery key
+        # rather than the ssh wire encoding.
+        shared = X25519.shared_secret(ephem_private, u)
+        tweak = HKDF.sha256(Bytes.empty, wire, ED25519_INFO.to_slice, 32)
+        tweaked = X25519.shared_secret(tweak, shared)
+
+        salt = Bytes.new(ephem_public.size + u.size)
+        ephem_public.copy_to(salt)
+        u.copy_to(salt + ephem_public.size)
+        wrap_key = HKDF.sha256(tweaked, salt, ED25519_INFO.to_slice, 32)
+
         body = ChaCha20Poly1305.encrypt(wrap_key, Bytes.new(12), file_key)
         Format::Stanza.new(ED25519_TYPE, [tag(wire), Format.b64_encode(ephem_public)], body)
       ensure
@@ -500,11 +499,9 @@ module Age
         @x25519_public.copy_to(salt + ephemeral_public.size)
         wrap_key = HKDF.sha256(tweaked, salt, ED25519_INFO.to_slice, ChaCha20Poly1305::KEY_SIZE)
 
-        begin
-          ChaCha20Poly1305.decrypt(wrap_key, ZERO_WRAP_NONCE.to_slice, body)
-        ensure
-          Secure.zeroize(shared, tweaked, salt, wrap_key)
-        end
+        ChaCha20Poly1305.decrypt(wrap_key, ZERO_WRAP_NONCE.to_slice, body)
+      ensure
+        Secure.zeroize(shared, tweaked, salt, wrap_key)
       end
 
       # An ssh-rsa stanza carries only the recipient tag; the body is the file

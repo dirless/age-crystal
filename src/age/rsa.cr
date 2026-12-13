@@ -315,55 +315,58 @@ module Age
     private def self.mod_pow(base : Array(UInt32), exponent : Bytes, n : Array(UInt32)) : Array(UInt32)
       len = n.size
       n0inv = mont_n0inv(n[0])
-      r, r2 = mont_r_and_r2(n)
       n_s = limb_slice(n)
       scratch = StaticArray(UInt32, SCRATCH_LIMBS).new(0_u32)
       t = scratch.to_slice[0, len + 2]
+      begin
+        r, r2 = mont_r_and_r2(n)
 
-      # Montgomery form of base, then square and multiply on the exponent bits.
-      factor = Array(UInt32).new(len, 0_u32)
-      tmp = Array(UInt32).new(len, 0_u32)
-      mont_mul(limb_slice(base), limb_slice(r2), n_s, n0inv, t, limb_slice(factor))
-      result = r.dup
-      started = false
-      exponent.each do |byte|
-        shift = 7
-        while shift >= 0
-          bit = (byte >> shift) & 1_u8
-          if started
-            mont_mul(limb_slice(result), limb_slice(result), n_s, n0inv, t, limb_slice(tmp))
-            result, tmp = tmp, result
-            if bit == 1
-              mont_mul(limb_slice(result), limb_slice(factor), n_s, n0inv, t, limb_slice(tmp))
+        # Montgomery form of base, then square and multiply on the exponent bits.
+        factor = Array(UInt32).new(len, 0_u32)
+        tmp = Array(UInt32).new(len, 0_u32)
+        mont_mul(limb_slice(base), limb_slice(r2), n_s, n0inv, t, limb_slice(factor))
+        result = r.dup
+        started = false
+        exponent.each do |byte|
+          shift = 7
+          while shift >= 0
+            bit = (byte >> shift) & 1_u8
+            if started
+              mont_mul(limb_slice(result), limb_slice(result), n_s, n0inv, t, limb_slice(tmp))
               result, tmp = tmp, result
+              if bit == 1
+                mont_mul(limb_slice(result), limb_slice(factor), n_s, n0inv, t, limb_slice(tmp))
+                result, tmp = tmp, result
+              end
+            elsif bit == 1
+              # Copy rather than alias, so the later result/tmp swap never
+              # overwrites the factor buffer.
+              i = 0
+              while i < len
+                result[i] = factor[i]
+                i += 1
+              end
+              started = true
             end
-          elsif bit == 1
-            # Copy rather than alias, so the later result/tmp swap never
-            # overwrites the factor buffer.
-            i = 0
-            while i < len
-              result[i] = factor[i]
-              i += 1
-            end
-            started = true
+            shift -= 1
           end
-          shift -= 1
         end
-      end
 
-      # Back to plain form: multiplying by 1 drops the R^-1 factor.
-      one = Array(UInt32).new(len, 0_u32)
-      one[0] = 1_u32
-      plain = Array(UInt32).new(len, 0_u32)
-      mont_mul(limb_slice(result), limb_slice(one), n_s, n0inv, t, limb_slice(plain))
-      wipe(r)
-      wipe(r2)
-      wipe(factor)
-      wipe(result)
-      wipe(tmp)
-      wipe(one)
-      Secure.zeroize(scratch.to_slice)
-      plain
+        # Back to plain form: multiplying by 1 drops the R^-1 factor.
+        one = Array(UInt32).new(len, 0_u32)
+        one[0] = 1_u32
+        plain = Array(UInt32).new(len, 0_u32)
+        mont_mul(limb_slice(result), limb_slice(one), n_s, n0inv, t, limb_slice(plain))
+        plain
+      ensure
+        wipe(r)
+        wipe(r2)
+        wipe(factor)
+        wipe(result)
+        wipe(tmp)
+        wipe(one)
+        Secure.zeroize(scratch.to_slice)
+      end
     end
 
     # All-ones when *a* equals *b*, all-zeros otherwise, without a branch.
@@ -387,7 +390,6 @@ module Age
       len = n.size
       window_count = windows || (len * 8)
       n0inv = mont_n0inv(n[0])
-      r, r2 = mont_r_and_r2(n)
       n_s = limb_slice(n)
       scratch = StaticArray(UInt32, SCRATCH_LIMBS).new(0_u32)
       t = scratch.to_slice[0, len + 2]
@@ -397,75 +399,78 @@ module Age
       exp_bytes = (window_count + 1) // 2
       raise Error.new("RSA private exponent is larger than its modulus") if exponent.size > exp_bytes
       padded = Bytes.new(exp_bytes)
-      exponent.copy_to(padded + (exp_bytes - exponent.size))
-
-      # 16-entry table of factor^i in Montgomery form.
       table = Array(Array(UInt32)).new(16)
-      factor = Array(UInt32).new(len, 0_u32)
-      mont_mul(limb_slice(base), limb_slice(r2), n_s, n0inv, t, limb_slice(factor))
-      table << r.dup
-      table << factor.dup
-      index = 2
-      while index < 16
-        slot = Array(UInt32).new(len, 0_u32)
-        mont_mul(limb_slice(table[index - 1]), limb_slice(factor), n_s, n0inv, t, limb_slice(slot))
-        table << slot
-        index += 1
-      end
+      begin
+        exponent.copy_to(padded + (exp_bytes - exponent.size))
+        r, r2 = mont_r_and_r2(n)
 
-      result = r.dup
-      tmp = Array(UInt32).new(len, 0_u32)
-      selected = Array(UInt32).new(len, 0_u32)
-
-      window = 0
-      while window < window_count
-        byte = padded[window >> 1]
-        digit = (window & 1) == 0 ? (byte >> 4) : (byte & 0x0F_u8)
-
-        4.times do
-          mont_mul(limb_slice(result), limb_slice(result), n_s, n0inv, t, limb_slice(tmp))
-          result, tmp = tmp, result
+        # 16-entry table of factor^i in Montgomery form.
+        factor = Array(UInt32).new(len, 0_u32)
+        mont_mul(limb_slice(base), limb_slice(r2), n_s, n0inv, t, limb_slice(factor))
+        table << r.dup
+        table << factor.dup
+        index = 2
+        while index < 16
+          slot = Array(UInt32).new(len, 0_u32)
+          mont_mul(limb_slice(table[index - 1]), limb_slice(factor), n_s, n0inv, t, limb_slice(slot))
+          table << slot
+          index += 1
         end
 
-        # Read all 16 entries and keep the one that matches, with no branch.
-        i = 0
-        while i < len
-          selected[i] = 0_u32
-          i += 1
-        end
-        candidate = 0
-        while candidate < 16
-          mask = eq_mask(candidate.to_u32, digit.to_u32)
+        result = r.dup
+        tmp = Array(UInt32).new(len, 0_u32)
+        selected = Array(UInt32).new(len, 0_u32)
+
+        window = 0
+        while window < window_count
+          byte = padded[window >> 1]
+          digit = (window & 1) == 0 ? (byte >> 4) : (byte & 0x0F_u8)
+
+          4.times do
+            mont_mul(limb_slice(result), limb_slice(result), n_s, n0inv, t, limb_slice(tmp))
+            result, tmp = tmp, result
+          end
+
+          # Read all 16 entries and keep the one that matches, with no branch.
           i = 0
           while i < len
-            selected[i] = (selected[i] & ~mask) | (table[candidate][i] & mask)
+            selected[i] = 0_u32
             i += 1
           end
-          candidate += 1
+          candidate = 0
+          while candidate < 16
+            mask = eq_mask(candidate.to_u32, digit.to_u32)
+            i = 0
+            while i < len
+              selected[i] = (selected[i] & ~mask) | (table[candidate][i] & mask)
+              i += 1
+            end
+            candidate += 1
+          end
+
+          mont_mul(limb_slice(result), limb_slice(selected), n_s, n0inv, t, limb_slice(tmp))
+          result, tmp = tmp, result
+          window += 1
         end
 
-        mont_mul(limb_slice(result), limb_slice(selected), n_s, n0inv, t, limb_slice(tmp))
-        result, tmp = tmp, result
-        window += 1
+        # Back to plain form: multiplying by 1 drops the R^-1 factor.
+        one = Array(UInt32).new(len, 0_u32)
+        one[0] = 1_u32
+        plain = Array(UInt32).new(len, 0_u32)
+        mont_mul(limb_slice(result), limb_slice(one), n_s, n0inv, t, limb_slice(plain))
+        plain
+      ensure
+        wipe(r)
+        wipe(r2)
+        wipe(factor)
+        wipe(result)
+        wipe(tmp)
+        wipe(selected)
+        wipe(one)
+        table.each { |memo| wipe(memo) }
+        Secure.zeroize(padded)
+        Secure.zeroize(scratch.to_slice)
       end
-
-      # Back to plain form: multiplying by 1 drops the R^-1 factor.
-      one = Array(UInt32).new(len, 0_u32)
-      one[0] = 1_u32
-      plain = Array(UInt32).new(len, 0_u32)
-      mont_mul(limb_slice(result), limb_slice(one), n_s, n0inv, t, limb_slice(plain))
-
-      wipe(r)
-      wipe(r2)
-      wipe(factor)
-      wipe(result)
-      wipe(tmp)
-      wipe(selected)
-      wipe(one)
-      table.each { |memo| wipe(memo) }
-      Secure.zeroize(padded)
-      Secure.zeroize(scratch.to_slice)
-      plain
     end
 
     # Whether a CRT hint really belongs to *n*: the primes multiply back to the
@@ -589,54 +594,56 @@ module Age
       raise Error.new("RSA CRT parameters are empty") if p_bytes.empty? || q_bytes.empty? || iqmp_bytes.empty?
       len_p = (p_bytes.size + 3) // 4
       len_q = (q_bytes.size + 3) // 4
-      p = to_limbs(p_bytes, len_p)
-      q = to_limbs(q_bytes, len_q)
-      raise Error.new("RSA prime factor must be odd") unless p[0].odd? && q[0].odd?
-
-      windows = n.size * 8
-      cp = reduce_mod(c, p)
-      cq = reduce_mod(c, q)
-      mp = mod_pow_secret(cp, exponent, p, windows)
-      mq = mod_pow_secret(cq, exponent, q, windows)
-
-      n0inv = mont_n0inv(p[0])
-      rp, r2p = mont_r_and_r2(p)
       scratch = StaticArray(UInt32, SCRATCH_LIMBS).new(0_u32)
-      t = scratch.to_slice[0, len_p + 2]
-      p_s = limb_slice(p)
-      mq_p = reduce_mod(mq, p)
-      diff = mod_sub(mp, mq_p, p)
-      iqmp_p = to_limbs(iqmp_bytes, len_p)
-      diff_m = Array(UInt32).new(len_p, 0_u32)
-      iq_m = Array(UInt32).new(len_p, 0_u32)
-      prod_m = Array(UInt32).new(len_p, 0_u32)
-      one = Array(UInt32).new(len_p, 0_u32)
-      one[0] = 1_u32
-      h = Array(UInt32).new(len_p, 0_u32)
-      mont_mul(limb_slice(diff), limb_slice(r2p), p_s, n0inv, t, limb_slice(diff_m))
-      mont_mul(limb_slice(iqmp_p), limb_slice(r2p), p_s, n0inv, t, limb_slice(iq_m))
-      mont_mul(limb_slice(diff_m), limb_slice(iq_m), p_s, n0inv, t, limb_slice(prod_m))
-      mont_mul(limb_slice(prod_m), limb_slice(one), p_s, n0inv, t, limb_slice(h))
+      begin
+        p = to_limbs(p_bytes, len_p)
+        q = to_limbs(q_bytes, len_q)
+        raise Error.new("RSA prime factor must be odd") unless p[0].odd? && q[0].odd?
 
-      result = recombine(mq, h, q, n.size)
-      wipe(p)
-      wipe(q)
-      wipe(cp)
-      wipe(cq)
-      wipe(mp)
-      wipe(mq)
-      wipe(mq_p)
-      wipe(diff)
-      wipe(iqmp_p)
-      wipe(diff_m)
-      wipe(iq_m)
-      wipe(prod_m)
-      wipe(one)
-      wipe(h)
-      wipe(rp)
-      wipe(r2p)
-      Secure.zeroize(scratch.to_slice)
-      result
+        windows = n.size * 8
+        cp = reduce_mod(c, p)
+        cq = reduce_mod(c, q)
+        mp = mod_pow_secret(cp, exponent, p, windows)
+        mq = mod_pow_secret(cq, exponent, q, windows)
+
+        n0inv = mont_n0inv(p[0])
+        rp, r2p = mont_r_and_r2(p)
+        t = scratch.to_slice[0, len_p + 2]
+        p_s = limb_slice(p)
+        mq_p = reduce_mod(mq, p)
+        diff = mod_sub(mp, mq_p, p)
+        iqmp_p = to_limbs(iqmp_bytes, len_p)
+        diff_m = Array(UInt32).new(len_p, 0_u32)
+        iq_m = Array(UInt32).new(len_p, 0_u32)
+        prod_m = Array(UInt32).new(len_p, 0_u32)
+        one = Array(UInt32).new(len_p, 0_u32)
+        one[0] = 1_u32
+        h = Array(UInt32).new(len_p, 0_u32)
+        mont_mul(limb_slice(diff), limb_slice(r2p), p_s, n0inv, t, limb_slice(diff_m))
+        mont_mul(limb_slice(iqmp_p), limb_slice(r2p), p_s, n0inv, t, limb_slice(iq_m))
+        mont_mul(limb_slice(diff_m), limb_slice(iq_m), p_s, n0inv, t, limb_slice(prod_m))
+        mont_mul(limb_slice(prod_m), limb_slice(one), p_s, n0inv, t, limb_slice(h))
+
+        recombine(mq, h, q, n.size)
+      ensure
+        wipe(p)
+        wipe(q)
+        wipe(cp)
+        wipe(cq)
+        wipe(mp)
+        wipe(mq)
+        wipe(mq_p)
+        wipe(diff)
+        wipe(iqmp_p)
+        wipe(diff_m)
+        wipe(iq_m)
+        wipe(prod_m)
+        wipe(one)
+        wipe(h)
+        wipe(rp)
+        wipe(r2p)
+        Secure.zeroize(scratch.to_slice)
+      end
     end
 
     # a - b mod m for a, b < m, adding m back under a mask when it borrowed.
@@ -991,7 +998,8 @@ module Age
     end
 
     # Wipes a limb array through the same helper used for byte buffers.
-    private def self.wipe(limbs : Array(UInt32)) : Nil
+    private def self.wipe(limbs : Array(UInt32)?) : Nil
+      return unless limbs
       Secure.zeroize(Slice.new(limbs.to_unsafe, limbs.size))
     end
 

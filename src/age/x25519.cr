@@ -324,55 +324,57 @@ module Age
       # rejected here rather than read past its end.
       raise Age::Error.new("X25519 public key must be 32 bytes") if u_bytes.size < 32
       k = StaticArray(UInt8, 32).new(0_u8)
-      clamp(k_bytes, k.to_slice)
-      x1 = fe_frombytes(u_bytes)
-      x2 = ONE
-      z2 = ZERO
-      x3 = x1
-      z3 = ONE
-      swap = 0_u64
-      kp = k.to_unsafe
+      begin
+        clamp(k_bytes, k.to_slice)
+        x1 = fe_frombytes(u_bytes)
+        x2 = ONE
+        z2 = ZERO
+        x3 = x1
+        z3 = ONE
+        swap = 0_u64
+        kp = k.to_unsafe
 
-      # Bits 255 down to 0, one clamped byte at a time. Bit 255 is always 0
-      # after clamping, and a leading zero bit leaves the ladder state alone,
-      # so this is the same as the RFC's 254.downto(0).
-      byte_index = 31
-      while byte_index >= 0
-        byte = kp[byte_index]
-        shift = 7
-        while shift >= 0
-          k_t = ((byte >> shift) & 1).to_u64
-          swap ^= k_t
-          fe_cswap!(pointerof(x2), pointerof(x3), swap)
-          fe_cswap!(pointerof(z2), pointerof(z3), swap)
-          swap = k_t
+        # Bits 255 down to 0, one clamped byte at a time. Bit 255 is always 0
+        # after clamping, and a leading zero bit leaves the ladder state alone,
+        # so this is the same as the RFC's 254.downto(0).
+        byte_index = 31
+        while byte_index >= 0
+          byte = kp[byte_index]
+          shift = 7
+          while shift >= 0
+            k_t = ((byte >> shift) & 1).to_u64
+            swap ^= k_t
+            fe_cswap!(pointerof(x2), pointerof(x3), swap)
+            fe_cswap!(pointerof(z2), pointerof(z3), swap)
+            swap = k_t
 
-          a = fe_add(x2, z2)
-          aa = fe_sq(a)
-          b = fe_sub(x2, z2)
-          bb = fe_sq(b)
-          e = fe_sub(aa, bb)
-          c = fe_add(x3, z3)
-          d = fe_sub(x3, z3)
-          da = fe_mul(d, a)
-          cb = fe_mul(c, b)
-          x3 = fe_sq(fe_add(da, cb))
-          z3 = fe_mul(x1, fe_sq(fe_sub(da, cb)))
-          x2 = fe_mul(aa, bb)
-          z2 = fe_mul(e, fe_add(bb, fe_mul121666(e)))
-          shift -= 1
+            a = fe_add(x2, z2)
+            aa = fe_sq(a)
+            b = fe_sub(x2, z2)
+            bb = fe_sq(b)
+            e = fe_sub(aa, bb)
+            c = fe_add(x3, z3)
+            d = fe_sub(x3, z3)
+            da = fe_mul(d, a)
+            cb = fe_mul(c, b)
+            x3 = fe_sq(fe_add(da, cb))
+            z3 = fe_mul(x1, fe_sq(fe_sub(da, cb)))
+            x2 = fe_mul(aa, bb)
+            z2 = fe_mul(e, fe_add(bb, fe_mul121666(e)))
+            shift -= 1
+          end
+          byte_index -= 1
         end
-        byte_index -= 1
+
+        fe_cswap!(pointerof(x2), pointerof(x3), swap)
+        fe_cswap!(pointerof(z2), pointerof(z3), swap)
+
+        fe_tobytes(fe_mul(x2, fe_invert(z2)))
+      ensure
+        # The clamped scalar is a private key in the clear; drop it before this
+        # frame is reused, on the exception path too.
+        Secure.zeroize(k.to_slice)
       end
-
-      fe_cswap!(pointerof(x2), pointerof(x3), swap)
-      fe_cswap!(pointerof(z2), pointerof(z3), swap)
-
-      result = fe_tobytes(fe_mul(x2, fe_invert(z2)))
-      # The clamped scalar is a private key in the clear; drop it before this
-      # frame is reused. Nothing reads it after the ladder finishes.
-      Secure.zeroize(k.to_slice)
-      result
     end
 
     def self.generate_keypair : {Bytes, Bytes}

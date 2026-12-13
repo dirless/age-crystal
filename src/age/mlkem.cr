@@ -476,6 +476,7 @@ module Age
       accumulator = ZERO_POLY
       product = ZERO_POLY
       compressed = ZERO_POLY
+      u = StaticArray(Poly, K).new(ZERO_POLY)
       begin
         counter = 0
         K.times do |i|
@@ -492,7 +493,6 @@ module Age
 
         K.times { |i| y_hat[i] = ntt(y[i]) }
 
-        u = StaticArray(Poly, K).new(ZERO_POLY)
         K.times do |i|
           accumulator = ZERO_POLY
           K.times do |j|
@@ -519,7 +519,7 @@ module Age
         byte_encode_into(compressed, DV, ciphertext[K * POLY_BYTES_DU, POLY_BYTES_DV])
         ciphertext
       ensure
-        wipe(y, e1, y_hat, e2, bits, mu, v, accumulator, product, compressed)
+        wipe(y, e1, y_hat, e2, bits, mu, v, u, accumulator, product, compressed)
       end
     end
 

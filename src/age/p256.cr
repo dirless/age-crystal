@@ -691,17 +691,23 @@ module Age
       check_scalar(private_key)
       peer = parse_point(peer_public_key)
       product = point_multiply(peer, private_key)
-      raise Age::Error.new("P-256 shared secret is the point at infinity") if fe_zero?(product.z)
-
-      x, y = to_affine(product)
       begin
-        fe_to_bytes(x)
+        raise Age::Error.new("P-256 shared secret is the point at infinity") if fe_zero?(product.z)
+
+        x, y = to_affine(product)
+        begin
+          fe_to_bytes(x)
+        ensure
+          # The affine coordinates are the raw shared secret, so the stack
+          # copies are wiped once they have been encoded. The returned Bytes is
+          # the caller's.
+          Secure.zeroize(x.to_slice)
+          Secure.zeroize(y.to_slice)
+        end
       ensure
-        # The affine coordinates are the raw shared secret, so the stack
-        # copies are wiped once they have been encoded. The returned Bytes is
-        # the caller's.
-        Secure.zeroize(x.to_slice)
-        Secure.zeroize(y.to_slice)
+        # The projective product is the same secret, wiped on every path
+        # including the infinity error.
+        Secure.zeroize(Slice.new(pointerof(product).as(UInt8*), sizeof(Point)))
       end
     end
 
