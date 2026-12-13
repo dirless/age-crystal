@@ -43,13 +43,26 @@ module Age
       nil
     end
 
-    # Overwrites a slice of any element type with its zero value, for buffers
-    # that are not byte slices. Every Crystal primitive's zero value is
-    # all-zero bytes, which is what the volatile memset writes.
+    # Overwrites a slice of a numeric element type (any integer or float
+    # width, or a StaticArray nested up to four deep) with zero, for buffers that are not byte slices. Only those types
+    # are accepted: their zero value is all-zero bytes, which is what the
+    # volatile memset writes. For a reference, union or other non-numeric
+    # element type, all-zero bytes would be a null pointer or a bad type id, so
+    # the overload is rejected at compile time. The byte count is computed in
+    # UInt64, so a slice above 2 GiB does not overflow.
     def self.zeroize(slice : Slice(T)) : Nil forall T
+      {%
+        elem = T
+        [1, 2, 3, 4].each do
+          elem = elem.type_vars[0] if elem < StaticArray
+        end
+        unless elem < Int || elem < Float
+          raise "Age::Secure.zeroize only accepts slices of integer or float elements, not Slice(#{T})"
+        end
+      %}
       return if slice.empty?
 
-      Intrinsics.memset(slice.to_unsafe.as(Void*), 0_u8, (slice.size * sizeof(T)).to_u64, true)
+      Intrinsics.memset(slice.to_unsafe.as(Void*), 0_u8, slice.size.to_u64 &* sizeof(T).to_u64, true)
       nil
     end
   end

@@ -22,6 +22,17 @@ describe Age::Secure do
       assert_equal [0_u32, 0_u32, 0_u32], words.to_a
     end
 
+    it "overwrites UInt64 and UInt32 slices and accepts empty ones" do
+      wide = Slice[0xDEADBEEFCAFEF00D_u64, UInt64::MAX]
+      narrow = Slice[0xDEADBEEF_u32, UInt32::MAX, 7_u32]
+      Age::Secure.zeroize(wide)
+      Age::Secure.zeroize(narrow)
+      assert_equal [0_u64, 0_u64], wide.to_a
+      assert_equal [0_u32, 0_u32, 0_u32], narrow.to_a
+      Age::Secure.zeroize(Slice(UInt64).empty)
+      Age::Secure.zeroize(Slice(UInt32).empty)
+    end
+
     it "leaves the slice usable after wiping it" do
       bytes = Bytes.new(16, 0x42_u8)
       Age::Secure.zeroize(bytes)
