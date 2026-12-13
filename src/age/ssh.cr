@@ -99,6 +99,9 @@ module Age
       unless type == ED25519_TYPE || type == RSA_TYPE
         raise Error.new("Unsupported SSH recipient type: #{type}")
       end
+      if (fields[0] == ED25519_TYPE || fields[0] == RSA_TYPE) && fields[0] != type
+        raise Error.new("SSH public key type #{fields[0]} does not match its key body (#{type})")
+      end
 
       validate(wire)
       type == RSA_TYPE ? canonical_rsa_wire(wire) : wire
@@ -312,15 +315,17 @@ module Age
 
       cipher, rest = read_string(blob, magic.size)
       kdf, rest = read_string(rest, 0)
-      _kdf_options, rest = read_bytes(rest, 0)
+      kdf_options, rest = read_bytes(rest, 0)
       unless cipher == "none" && kdf == "none"
         raise Error.new(
           "Passphrase-protected SSH keys are not supported (cipher #{cipher}, KDF #{kdf})")
       end
+      raise Error.new("Invalid SSH private key: KDF options must be empty") unless kdf_options.empty?
 
       count, rest = read_u32(rest, 0)
       raise Error.new("SSH private key must contain exactly one key") unless count == 1
       public_wire, rest = read_bytes(rest, 0)
+      # x/crypto/ssh ignores anything after the private block, and so does this.
       private_blob, _rest = read_bytes(rest, 0)
 
       check1, rest = read_u32(private_blob, 0)
@@ -342,6 +347,15 @@ module Age
       end
     end
 
+    # What follows the comment is block padding: 1, 2, 3, ..., as
+    # x/crypto/ssh checkOpenSSHKeyPadding requires. Like Go, the length is not
+    # capped, so keys padded to a larger block size by other tools still load.
+    private def self.check_padding(padding : Bytes) : Nil
+      valid = true
+      padding.each_with_index { |byte, i| valid = false unless byte == i + 1 }
+      raise Error.new("Invalid SSH private key: bad padding") unless valid
+    end
+
     # The ed25519 private value is the 32-byte seed followed by the public key;
     # only the seed is needed, and the X25519 scalar comes from hashing it.
     private def self.parse_ed25519_private(public_wire : Bytes, bytes : Bytes) : PrivateKey
@@ -349,7 +363,17 @@ module Age
       raise Error.new("Invalid ssh-ed25519 private key: public key length") unless public_key.size == 32
       private_key, rest = read_bytes(rest, 0)
       raise Error.new("Invalid ssh-ed25519 private key: private key length") unless private_key.size == 64
-      _comment, _rest = read_string(rest, 0)
+      _comment, rest = read_string(rest, 0)
+      check_padding(rest)
+
+      _, wire_rest = read_string(public_wire, 0)
+      outer_key, outer_tail = read_bytes(wire_rest, 0)
+      unless outer_key.size == 32 && outer_tail.empty?
+        raise Error.new("Invalid ssh-ed25519 public key in private key container")
+      end
+      unless ConstantTime.eq(outer_key, public_key) && ConstantTime.eq(private_key[32, 32], public_key)
+        raise Error.new("SSH private key and public key do not match")
+      end
 
       PrivateKey.new(ED25519_TYPE, public_wire.dup, seed: private_key[0, 32].dup)
     end
@@ -360,12 +384,21 @@ module Age
     # ones.
     private def self.parse_rsa_private(public_wire : Bytes, bytes : Bytes) : PrivateKey
       modulus, rest = read_mpint(bytes, 0)
-      _public_exponent, rest = read_mpint(rest, 0)
+      public_exponent, rest = read_mpint(rest, 0)
       private_exponent, rest = read_mpint(rest, 0)
       iqmp, rest = read_mpint(rest, 0)
       prime_p, rest = read_mpint(rest, 0)
       prime_q, rest = read_mpint(rest, 0)
-      _comment, _rest = read_string(rest, 0)
+      _comment, rest = read_string(rest, 0)
+      check_padding(rest)
+
+      embedded = IO::Memory.new
+      write_string(embedded, RSA_TYPE.to_slice)
+      write_string(embedded, canonical_mpint(public_exponent))
+      write_string(embedded, canonical_mpint(modulus))
+      unless canonical_rsa_wire(public_wire) == embedded.to_slice
+        raise Error.new("SSH private key and public key do not match")
+      end
 
       PrivateKey.new(RSA_TYPE, public_wire.dup,
         modulus: modulus.dup, private_exponent: private_exponent.dup,

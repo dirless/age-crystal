@@ -184,6 +184,56 @@ private def zero_padded(bytes : Bytes, zeros : Int32) : Bytes
   result
 end
 
+# Builds an unencrypted container from scratch, so the consistency checks can
+# be tested without ssh-keygen.
+private def handmade_container(public_blob : Bytes, private_blob : Bytes, kdf_options : Bytes = Bytes.empty) : String
+  io = IO::Memory.new
+  io.write(SSH_CONTAINER_MAGIC.to_slice)
+  put_ssh_string(io, "none".to_slice)
+  put_ssh_string(io, "none".to_slice)
+  put_ssh_string(io, kdf_options)
+  io.write_bytes(1_u32, IO::ByteFormat::BigEndian)
+  put_ssh_string(io, public_blob)
+  put_ssh_string(io, private_blob)
+  armor_container(io.to_slice)
+end
+
+private def padding_bytes(size : Int32) : Bytes
+  Bytes.new(size) { |i| (i + 1).to_u8 }
+end
+
+# Private section of an ed25519 key with every field overridable.
+private def ed25519_private_section(
+  public_key : Bytes,
+  private_key : Bytes,
+  check2 : UInt32 = 0x01020304_u32,
+  padding : Bytes = padding_bytes(3),
+) : Bytes
+  io = IO::Memory.new
+  io.write_bytes(0x01020304_u32, IO::ByteFormat::BigEndian)
+  io.write_bytes(check2, IO::ByteFormat::BigEndian)
+  put_ssh_string(io, "ssh-ed25519".to_slice)
+  put_ssh_string(io, public_key)
+  put_ssh_string(io, private_key)
+  put_ssh_string(io, "c".to_slice)
+  io.write(padding)
+  io.to_slice
+end
+
+private def rsa_private_section(modulus : Bytes, exponent : Bytes) : Bytes
+  io = IO::Memory.new
+  io.write_bytes(7_u32, IO::ByteFormat::BigEndian)
+  io.write_bytes(7_u32, IO::ByteFormat::BigEndian)
+  put_ssh_string(io, "ssh-rsa".to_slice)
+  put_ssh_string(io, modulus)
+  put_ssh_string(io, exponent)
+  3.times { put_ssh_string(io, Bytes.new(4, 1_u8)) }
+  put_ssh_string(io, Bytes.new(4, 1_u8))
+  put_ssh_string(io, "c".to_slice)
+  io.write(padding_bytes(1))
+  io.to_slice
+end
+
 describe Age::SSH do
   describe ".ed25519_to_x25519" do
     it "maps the Ed25519 base point to the X25519 base point" do
@@ -209,6 +259,11 @@ describe Age::SSH do
     it "rejects a truncated wire encoding" do
       wire = ssh_wire("ssh-ed25519", Random::Secure.random_bytes(32))
       assert_raises(Age::Error) { Age::SSH.parse_public_key(Age::Format.b64_encode(wire[0, wire.size - 4])) }
+    end
+
+    it "rejects a type token that disagrees with the key body" do
+      wire = ssh_wire("ssh-ed25519", Random::Secure.random_bytes(32))
+      assert_raises(Age::Error) { Age::SSH.parse_public_key("ssh-rsa #{Age::Format.b64_encode(wire)}") }
     end
 
     it "rejects a non-ed25519 key length" do
@@ -313,6 +368,83 @@ describe Age::SSH do
         private_blob: io.to_slice))
       error = assert_raises(Age::Error) { Age::SSH.parse_private_key(pem) }
       assert_match(/Unsupported SSH private key type/, error.message.to_s)
+    end
+
+    it "accepts a handmade ed25519 container" do
+      pk = Bytes.new(32) { |i| (i + 9).to_u8 }
+      blob = ed25519_private_section(pk, pk + pk)
+      parsed = Age::SSH.parse_private_key(handmade_container(ssh_wire("ssh-ed25519", pk), blob))
+      assert_equal "ssh-ed25519", parsed.type
+    end
+
+    it "rejects differing check integers in a handmade container" do
+      pk = Bytes.new(32, 5_u8)
+      blob = ed25519_private_section(pk, pk + pk, check2: 0x01020305_u32)
+      error = assert_raises(Age::Error) do
+        Age::SSH.parse_private_key(handmade_container(ssh_wire("ssh-ed25519", pk), blob))
+      end
+      assert_match(/check bytes/, error.message.to_s)
+    end
+
+    it "accepts padding longer than one block, as x/crypto/ssh does" do
+      pk = Bytes.new(32, 5_u8)
+      wire = ssh_wire("ssh-ed25519", pk)
+      blob = ed25519_private_section(pk, pk + pk, padding: padding_bytes(15))
+      Age::SSH.parse_private_key(handmade_container(wire, blob))
+    end
+
+    it "rejects padding that is not 1, 2, 3, ..." do
+      pk = Bytes.new(32, 5_u8)
+      wire = ssh_wire("ssh-ed25519", pk)
+      [Bytes[1, 2, 4], Bytes[0, 0, 0]].each do |padding|
+        blob = ed25519_private_section(pk, pk + pk, padding: padding)
+        error = assert_raises(Age::Error) { Age::SSH.parse_private_key(handmade_container(wire, blob)) }
+        assert_match(/padding/, error.message.to_s)
+      end
+    end
+
+    it "rejects non-empty kdfoptions on an unencrypted key" do
+      pk = Bytes.new(32, 5_u8)
+      blob = ed25519_private_section(pk, pk + pk)
+      error = assert_raises(Age::Error) do
+        Age::SSH.parse_private_key(handmade_container(ssh_wire("ssh-ed25519", pk), blob, Bytes[1]))
+      end
+      assert_match(/KDF options/, error.message.to_s)
+    end
+
+    it "rejects an ed25519 public key that differs from the embedded one" do
+      pk = Bytes.new(32, 5_u8)
+      other = Bytes.new(32, 6_u8)
+      blob = ed25519_private_section(pk, pk + pk)
+      error = assert_raises(Age::Error) do
+        Age::SSH.parse_private_key(handmade_container(ssh_wire("ssh-ed25519", other), blob))
+      end
+      assert_match(/do not match/, error.message.to_s)
+    end
+
+    it "rejects an ed25519 private key whose second half differs from the public key" do
+      pk = Bytes.new(32, 5_u8)
+      blob = ed25519_private_section(pk, pk + Bytes.new(32, 6_u8))
+      error = assert_raises(Age::Error) do
+        Age::SSH.parse_private_key(handmade_container(ssh_wire("ssh-ed25519", pk), blob))
+      end
+      assert_match(/do not match/, error.message.to_s)
+    end
+
+    it "rejects an RSA modulus that differs from the outer public key" do
+      outer = rsa_wire(Bytes[1, 0, 1], zero_padded(RSA_MODULUS_BODY, 1))
+      other_n = RSA_MODULUS_BODY.dup
+      other_n[100] = (other_n[100] ^ 1_u8).to_u8!
+      error = assert_raises(Age::Error) do
+        Age::SSH.parse_private_key(handmade_container(outer, rsa_private_section(zero_padded(other_n, 1), Bytes[1, 0, 1])))
+      end
+      assert_match(/do not match/, error.message.to_s)
+    end
+
+    it "accepts an RSA container whose outer key has redundant leading zeros" do
+      outer = rsa_wire(zero_padded(Bytes[1, 0, 1], 2), zero_padded(RSA_MODULUS_BODY, 2))
+      blob = rsa_private_section(zero_padded(RSA_MODULUS_BODY, 1), Bytes[1, 0, 1])
+      assert_equal "ssh-rsa", Age::SSH.parse_private_key(handmade_container(outer, blob)).type
     end
 
     it "rejects a passphrase-protected container" do
