@@ -23,8 +23,10 @@ module Age
     HASH_LEN = SHA256::DIGEST_SIZE
 
     # Accepted modulus range. 512 bits is the smallest size any RSA definition
-    # allows, the ssh-rsa path insists on 2048, and 8192 bits is where
-    # schoolbook arithmetic stops being worth the wait.
+    # allows, and 8192 bits is where schoolbook arithmetic stops being worth the
+    # wait. Key-size policy belongs to the caller: a 512-bit modulus can be
+    # factored publicly, and this module accepts it anyway. Only ssh.cr
+    # enforces a floor (RSA_MIN_BITS = 2048) on the keys it hands in.
     MIN_BITS =  512
     MAX_BITS = 8192
 
@@ -319,7 +321,7 @@ module Age
       scratch = StaticArray(UInt32, SCRATCH_LIMBS).new(0_u32)
       t = scratch.to_slice[0, len + 2]
       begin
-        r, r2 = mont_r_and_r2(n)
+        r, r2 = mont_r_and_r2(n, public: true)
 
         # Montgomery form of base, then square and multiply on the exponent bits.
         factor = Array(UInt32).new(len, 0_u32)
@@ -475,8 +477,12 @@ module Age
 
     # Whether a CRT hint really belongs to *n*: the primes multiply back to the
     # modulus and iqmp is q^-1 mod p, not the p^-1 mod q that some exporters
-    # write. Every loop has a fixed length, so the check does not branch on the
-    # secret primes.
+    # write. The multiplications and the reduction run for a length fixed by
+    # the key's shape, and the equality checks fold every limb into one
+    # accumulator and branch once at the end, so no early exit follows the
+    # secret primes. What stays variable: the shape checks and the oddness
+    # check return early, and those depend on the byte lengths of the hint
+    # (public in the key file) or reject a malformed key outright.
     private def self.crt_matches?(n : Array(UInt32), crt : CrtParameters) : Bool
       p_bytes = trim(crt.p)
       q_bytes = trim(crt.q)
@@ -519,11 +525,21 @@ module Age
     end
 
     # Whether q * iqmp is 1 modulo p, which is the only reading of iqmp that
-    # makes the recombination step below correct.
+    # makes the recombination step below correct. Every limb is folded into one
+    # difference accumulator (and the iqmp < p comparison into a borrow chain),
+    # with a single branch on the combined result.
     private def self.iqmp_matches?(p : Array(UInt32), q : Array(UInt32), iqmp_bytes : Bytes) : Bool
       iqmp = to_limbs(iqmp_bytes, p.size)
       begin
-        return false if compare_limbs(iqmp, p) >= 0
+        # iqmp < p exactly when iqmp - p borrows out of the top limb.
+        borrow = 0_u64
+        i = 0
+        while i < p.size
+          borrow = ((iqmp[i].to_u64 &- p[i].to_u64 &- borrow) >> 32) & 1_u64
+          i += 1
+        end
+        diff = (1_u32 &- borrow.to_u32)
+
         wide = mul_limbs(q, iqmp)
         begin
           residue = reduce_mod(wide, p)
@@ -531,34 +547,34 @@ module Age
           wipe(wide)
         end
         begin
-          return false unless residue[0] == 1_u32
+          diff |= residue[0] ^ 1_u32
           i = 1
           while i < residue.size
-            return false unless residue[i] == 0_u32
+            diff |= residue[i]
             i += 1
           end
         ensure
           wipe(residue)
         end
+        diff == 0_u32
       ensure
         wipe(iqmp)
       end
-      true
     end
 
-    # True when the wide product of the two CRT primes equals *n*.
+    # True when the wide product of the two CRT primes equals *n*. Differences
+    # accumulate over every limb, with one branch on the total.
     private def self.product_matches?(product : Array(UInt32), n : Array(UInt32)) : Bool
+      diff = 0_u32
       i = 0
-      while i < n.size
-        value = i < product.size ? product[i] : 0_u32
-        return false unless value == n[i]
+      limit = Math.max(n.size, product.size)
+      while i < limit
+        a = i < product.size ? product[i] : 0_u32
+        b = i < n.size ? n[i] : 0_u32
+        diff |= a ^ b
         i += 1
       end
-      while i < product.size
-        return false unless product[i] == 0_u32
-        i += 1
-      end
-      true
+      diff == 0_u32
     end
 
     # Full schoolbook product of two limb arrays, as wide as both together.
@@ -584,8 +600,12 @@ module Age
     # c^d mod n through the Chinese remainder theorem. Two exponentiations with
     # half-size moduli do about half the work of one full-size exponentiation,
     # and the recombination m = mq + q * ((mp - mq) * iqmp mod p) is a handful
-    # of Montgomery multiplications. The reductions and the subtractive step use
-    # masked selects so they do not branch on the secret primes.
+    # of Montgomery multiplications. The reductions, the Montgomery constants and
+    # the subtractive step use masked selects, so no branch compares a value
+    # derived from the secret primes. Variable-time parts that remain: the
+    # byte lengths of p, q and iqmp (limb counts), the oddness check that
+    # rejects a malformed key, and the data-dependent loop bounds of the
+    # public ciphertext and the plain modulus.
     private def self.crt_mod_pow(c : Array(UInt32), exponent : Bytes, n : Array(UInt32),
                                  crt : CrtParameters) : Array(UInt32)
       p_bytes = trim(crt.p)
@@ -764,16 +784,17 @@ module Age
       result
     end
 
-    # R mod n and R^2 mod n with R = 2^(32 * len). R^2 comes from doubling R
-    # mod n 32 * len times with a conditional subtraction, so nothing here needs
-    # a division.
-    private def self.mont_r_and_r2(n : Array(UInt32)) : {Array(UInt32), Array(UInt32)}
+    # R mod n and R^2 mod n with R = 2^(32 * len). Both come from doubling mod n
+    # with a masked conditional subtraction, so nothing here needs a division.
+    # With *public* false (the modulus is a secret prime) the work is the same
+    # for every n: 2 * 32 * len doublings, no branch on the bits of n. With
+    # *public* true the modulus is the RSA public modulus, so the shortcut for
+    # a set top bit (R mod n is the two's complement of n) is allowed.
+    private def self.mont_r_and_r2(n : Array(UInt32), public : Bool = false) : {Array(UInt32), Array(UInt32)}
       len = n.size
       x = Array(UInt32).new(len, 0_u32)
 
-      if (n[len - 1] & 0x8000_0000_u32) != 0
-        # R < 2n, so R mod n is a single subtraction: R - n is the two's
-        # complement of n, and every RSA modulus has its top bit set.
+      if public && (n[len - 1] & 0x8000_0000_u32) != 0
         carry = 1_u64
         i = 0
         while i < len
@@ -794,7 +815,9 @@ module Age
 
     # x = 2x mod n in place. x < n, so 2x < 2n and one conditional subtraction
     # of n is exact; when the doubling overflowed R the subtraction's discarded
-    # borrow puts the missing R back.
+    # borrow puts the missing R back. The subtraction is decided by a mask from
+    # a borrow-only first pass and applied in a second pass, so there is no
+    # branch on the comparison with n and no allocation.
     private def self.double_mod!(x : Array(UInt32), n : Array(UInt32)) : Nil
       len = n.size
       carry = 0_u32
@@ -806,15 +829,22 @@ module Age
         i += 1
       end
 
-      unless carry == 0 && compare_limbs(x, n) < 0
-        borrow = 0_u64
-        i = 0
-        while i < len
-          diff = x[i].to_u64 &- n[i].to_u64 &- borrow
-          x[i] = lo32(diff)
-          borrow = (diff >> 32) & 1_u64
-          i += 1
-        end
+      # Final borrow of x - n: 1 exactly when x < n (ignoring the overflow bit).
+      borrow = 0_u64
+      i = 0
+      while i < len
+        borrow = ((x[i].to_u64 &- n[i].to_u64 &- borrow) >> 32) & 1_u64
+        i += 1
+      end
+      # Subtract unless there was no overflow and x < n.
+      mask = 0_u32 &- (carry | (1_u32 &- borrow.to_u32))
+      borrow = 0_u64
+      i = 0
+      while i < len
+        diff = x[i].to_u64 &- n[i].to_u64 &- borrow
+        x[i] = (lo32(diff) & mask) | (x[i] & ~mask)
+        borrow = (diff >> 32) & 1_u64
+        i += 1
       end
     end
 
@@ -983,18 +1013,6 @@ module Age
         i -= 1
       end
       0
-    end
-
-    # a -= b in place, ignoring the final borrow.
-    private def self.subtract_limbs(a : Array(UInt32), b : Array(UInt32)) : Nil
-      borrow = 0_u64
-      i = 0
-      while i < a.size
-        diff = a[i].to_u64 &- b[i].to_u64 &- borrow
-        a[i] = lo32(diff)
-        borrow = (diff >> 32) & 1_u64
-        i += 1
-      end
     end
 
     # Wipes a limb array through the same helper used for byte buffers.
