@@ -227,9 +227,11 @@ with an existing key).
 ```crystal
 Age.encrypt(data : Bytes | String, recipient : PublicKey, armor : Bool = false) : Bytes
 Age.encrypt(data : Bytes | String, recipients : Array(PublicKey), armor : Bool = false) : Bytes
+Age.encrypt(data : Bytes | String, recipient : Recipient, armor : Bool = false) : Bytes
 Age.encrypt(data : Bytes | String, recipients : Enumerable(Recipient), armor : Bool = false) : Bytes
 Age.encrypt(data : Bytes | String, passphrase : String, armor : Bool = false, log_n : Int32 = Scrypt::DEFAULT_LOG_N) : Bytes
 Age.encrypt(input : IO, output : IO, recipient : PublicKey | Recipient, armor : Bool = false) : Nil
+Age.encrypt(input : IO, output : IO, recipients : Array(PublicKey), armor : Bool = false) : Nil
 Age.encrypt(input : IO, output : IO, recipients : Enumerable(Recipient), armor : Bool = false) : Nil
 Age.encrypt(input : IO, output : IO, passphrase : String, armor : Bool = false, log_n : Int32 = Scrypt::DEFAULT_LOG_N) : Nil
 ```
@@ -334,11 +336,12 @@ crystal spec
 ```
 
 The suite pins the primitives against published vectors (RFC 7748, RFC 8439, RFC 4231,
-RFC 5869, RFC 7914, FIPS 180-4, FIPS 202, RFC 9180 A.5, the NIST ML-KEM-768 KAT, BIP-173)
+RFC 5869, RFC 7914, FIPS 180-4, FIPS 202, RFC 9180 A.5, one block of the NIST ML-KEM-768 KAT, the C2SP CCTV ML-KEM vectors with Go's accumulated hashes, BIP-173)
 and decrypts files recorded from the Go `age` CLI, including an armored passphrase file. A live interop group runs the real `age`
-binary when it is on `PATH` and skips otherwise. Three slow checks (the RFC 7748
-1,000,000-iteration vector, the FIPS 180-4 1,000,000-byte SHA-512 vector, and the
-default-work-factor passphrase fixture) run only with `AGE_SLOW_TESTS=1`.
+binary when it is on `PATH` and skips otherwise. Four slow checks (the RFC 7748
+1,000,000-iteration vector, the FIPS 180-4 1,000,000-byte SHA-512 vector, the
+default-work-factor passphrase fixture, and the 10,000-test ML-KEM-768 accumulated
+hash) run only with `AGE_SLOW_TESTS=1`.
 
 A randomized corpus in `spec/fuzz_spec.cr` feeds random and mutated ciphertexts to
 `Age.decrypt` and asserts that only `Age::Error` escapes; raise the iteration count
