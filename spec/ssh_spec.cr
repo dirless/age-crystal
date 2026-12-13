@@ -284,6 +284,17 @@ describe Age::SSH do
     end
   end
 
+  describe "off-curve ssh-ed25519 keys" do
+    it "refuses to wrap to a key whose y has no x on the curve" do
+      bad = Bytes.new(32)
+      bad[0] = 2_u8 # y = 2 is not on the curve
+      line = "ssh-ed25519 #{Age::Format.b64_encode(ssh_wire("ssh-ed25519", bad))}"
+      recipient = Age::SSH::Recipient.new(line)
+      assert_raises(Age::Error) { recipient.wrap(Random::Secure.random_bytes(16)) }
+      assert_raises(Age::Error) { Age.encrypt("hi".to_slice, recipient) }
+    end
+  end
+
   describe ".parse_private_key" do
     it "reads the type, public key and seed of an ed25519 key" do
       parsed = Age::SSH.parse_private_key(ED25519_PRIVATE_KEY)

@@ -92,6 +92,23 @@ describe Age::X25519 do
       end
     end
 
+    it "rejects a y with no matching x on the curve" do
+      # y = 2, 7, 8 and 11 make u/v a non-square (checked against Python).
+      [2, 7, 8, 11].each do |n|
+        bytes = Bytes.new(32)
+        bytes[0] = n.to_u8
+        assert_raises(Age::Error) { Age::X25519.montgomery_from_ed25519(bytes) }
+      end
+    end
+
+    it "accepts y values that are on the curve" do
+      [3, 4, 5, 6, 9, 10].each do |n|
+        bytes = Bytes.new(32)
+        bytes[0] = n.to_u8
+        assert_equal 32, Age::X25519.montgomery_from_ed25519(bytes).size
+      end
+    end
+
     it "rejects the degenerate y = 1 point" do
       assert_raises(Age::Error) do
         Age::X25519.montgomery_from_ed25519(hex("01" + ("00" * 30) + "00"))

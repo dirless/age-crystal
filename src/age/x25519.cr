@@ -245,6 +245,48 @@ module Age
       fe_mul(z_255_5, z11) # 2^255 - 21 = p - 2
     end
 
+    # z^((p-5)/8) = z^(2^252 - 3), the ref10 chain that extends fe_invert's
+    # prefix; used for the square root test in the Edwards point check.
+    private def self.fe_pow22523(z : Fe) : Fe
+      z2 = fe_sq(z)
+      z9 = fe_mul(fe_sq_times(z2, 2), z)
+      z11 = fe_mul(z9, z2)
+      z_5_0 = fe_mul(fe_sq(z11), z9)
+      z_10_0 = fe_mul(fe_sq_times(z_5_0, 5), z_5_0)
+      z_20_0 = fe_mul(fe_sq_times(z_10_0, 10), z_10_0)
+      z_40_0 = fe_mul(fe_sq_times(z_20_0, 20), z_20_0)
+      z_50_0 = fe_mul(fe_sq_times(z_40_0, 10), z_10_0)
+      z_100_0 = fe_mul(fe_sq_times(z_50_0, 50), z_50_0)
+      z_200_0 = fe_mul(fe_sq_times(z_100_0, 100), z_100_0)
+      z_250_0 = fe_mul(fe_sq_times(z_200_0, 50), z_50_0)
+      fe_mul(fe_sq_times(z_250_0, 2), z) # 2^252 - 3
+    end
+
+    # Edwards d = -121665/121666 mod p, 32 little-endian bytes.
+    private ED25519_D = StaticArray[
+      0xa3_u8, 0x78_u8, 0x59_u8, 0x13_u8, 0xca_u8, 0x4d_u8, 0xeb_u8, 0x75_u8,
+      0xab_u8, 0xd8_u8, 0x41_u8, 0x41_u8, 0x4d_u8, 0x0a_u8, 0x70_u8, 0x00_u8,
+      0x98_u8, 0xe8_u8, 0x79_u8, 0x77_u8, 0x79_u8, 0x40_u8, 0xc7_u8, 0x8c_u8,
+      0x73_u8, 0xfe_u8, 0x6f_u8, 0x2b_u8, 0xee_u8, 0x6c_u8, 0x03_u8, 0x52_u8,
+    ]
+
+    # True when (y^2 - 1) / (d y^2 + 1) is a square, i.e. some x makes (x, y) a
+    # point on -x^2 + y^2 = 1 + d x^2 y^2. With r = u v^3 (u v^7)^((p-5)/8),
+    # v r^2 is u or -u exactly when u/v is a square.
+    private def self.ed25519_on_curve?(y : Fe) : Bool
+      d = ED25519_D
+      y2 = fe_sq(y)
+      u = fe_carry(fe_sub(y2, ONE)) # tight limbs, so negating below cannot underflow
+      v = fe_add(fe_mul(y2, fe_frombytes(d.to_slice)), ONE)
+      v3 = fe_mul(fe_sq(v), v)
+      v7 = fe_mul(fe_sq(v3), v)
+      r = fe_mul(fe_mul(u, v3), fe_pow22523(fe_mul(u, v7)))
+      check = fe_tobytes(fe_mul(v, fe_sq(r)))
+      pos = fe_tobytes(u)
+      neg = fe_tobytes(fe_sub(ZERO, u))
+      check == pos || check == neg
+    end
+
     # Serialise as 32 little-endian bytes, fully reduced modulo p. The final
     # subtraction is a masked select, not a branch: q is 1 when the value is at
     # least p, and adding 19 * q while dropping the carry past bit 254 is the
@@ -412,6 +454,13 @@ module Age
       degenerate = 1_u8 ^ reduced[0]
       31.times { |i| degenerate |= reduced[i + 1] }
       raise Age::Error.new("Invalid Ed25519 public key: degenerate point") if degenerate == 0
+
+      # Go's edwards25519 SetBytes (used by agessh) rejects a y with no x on
+      # the curve, so a corrupted key fails here instead of yielding a recipient
+      # nobody can decrypt to.
+      unless ed25519_on_curve?(y_fe)
+        raise Age::Error.new("Invalid Ed25519 public key: not a point on the curve")
+      end
 
       fe_tobytes(fe_mul(fe_add(ONE, y_fe), fe_invert(fe_sub(ONE, y_fe))))
     end
