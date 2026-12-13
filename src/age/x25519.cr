@@ -29,11 +29,9 @@ module Age
     private alias Fe = StaticArray(UInt64, 5)
 
     # u-coordinate of the Curve25519 base point, 9 as 32 little-endian bytes.
-    BASE = begin
-      b = Bytes.new(32)
-      b[0] = 9_u8
-      b
-    end
+    # Private and a StaticArray, so no shared mutable buffer is reachable:
+    # public_from_private copies it to the stack.
+    private BASE_U = StaticArray(UInt8, 32).new { |i| i == 0 ? 9_u8 : 0_u8 }
 
     # Field elements 1 and 0 as limb tuples, shared instead of repeated as
     # literals.
@@ -309,9 +307,7 @@ module Age
     # Clamp the scalar per RFC 7748 section 5 into a caller-provided buffer, so
     # the copy that gets mutated never has to be allocated.
     private def self.clamp(k : Bytes, dst : Bytes) : Nil
-      # k[0, 32] bounds-checks the scalar and drops any bytes past the 32 the
-      # ladder reads, the same way the previous dup-then-slice did.
-      k[0, 32].copy_to(dst)
+      k.copy_to(dst)
       dst[0] &= 248_u8
       dst[31] &= 127_u8
       dst[31] |= 64_u8
@@ -320,9 +316,10 @@ module Age
     # Montgomery ladder scalar multiplication (RFC 7748 section 5): 255 bits,
     # most significant first, with the conditional swap folded into the loop.
     def self.scalarmult(k_bytes : Bytes, u_bytes : Bytes) : Bytes
-      # The ladder reads exactly 32 bytes of u, so a short slice has to be
-      # rejected here rather than read past its end.
-      raise Age::Error.new("X25519 public key must be 32 bytes") if u_bytes.size < 32
+      # The ladder reads exactly 32 bytes of each input; reject any other size
+      # instead of reading past the end or silently truncating.
+      raise Age::Error.new("X25519 scalar must be 32 bytes") unless k_bytes.size == 32
+      raise Age::Error.new("X25519 public key must be 32 bytes") unless u_bytes.size == 32
       k = StaticArray(UInt8, 32).new(0_u8)
       begin
         clamp(k_bytes, k.to_slice)
@@ -379,11 +376,12 @@ module Age
 
     def self.generate_keypair : {Bytes, Bytes}
       private_key = Random::Secure.random_bytes(32)
-      {private_key, scalarmult(private_key, BASE)}
+      {private_key, public_from_private(private_key)}
     end
 
     def self.public_from_private(private_key : Bytes) : Bytes
-      scalarmult(private_key, BASE)
+      base = BASE_U # StaticArray copy on the stack, never shared
+      scalarmult(private_key, base.to_slice)
     end
 
     # Converts a 32-byte Ed25519 public key (compressed y, little endian, with the
@@ -420,7 +418,11 @@ module Age
 
     def self.shared_secret(private_key : Bytes, peer_public_key : Bytes) : Bytes
       result = scalarmult(private_key, peer_public_key)
-      raise Age::Error.new("X25519 produced all-zero shared secret (low-order point)") if result.all?(&.zero?)
+      # OR every byte so the time does not depend on where the first non-zero
+      # byte sits, then branch once.
+      acc = 0_u8
+      result.each { |b| acc |= b }
+      raise Age::Error.new("X25519 produced all-zero shared secret (low-order point)") if acc == 0
       result
     end
   end

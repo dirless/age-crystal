@@ -73,7 +73,6 @@ describe Age::X25519 do
     it "maps the Ed25519 base point to the X25519 base point" do
       converted = Age::X25519.montgomery_from_ed25519(
         hex("58" + ("66" * 31)))
-      assert_equal Age::X25519::BASE.hexstring, converted.hexstring
       assert_equal "0900000000000000000000000000000000000000000000000000000000000000", converted.hexstring
     end
 
@@ -167,11 +166,17 @@ describe Age::X25519 do
     end
   end
 
-  describe "BASE" do
-    it "is the u = 9 base point encoded as 32 bytes" do
-      assert_equal 32, Age::X25519::BASE.size
-      assert_equal "0900000000000000000000000000000000000000000000000000000000000000",
-        Age::X25519::BASE.hexstring
+  describe "input sizes" do
+    it "rejects scalars and points that are not 32 bytes" do
+      ok = Bytes.new(32, 1_u8)
+      [31, 33, 0, 64].each do |n|
+        bad = Bytes.new(n, 1_u8)
+        assert_raises(Age::Error) { Age::X25519.scalarmult(bad, ok) }
+        assert_raises(Age::Error) { Age::X25519.scalarmult(ok, bad) }
+        assert_raises(Age::Error) { Age::X25519.shared_secret(bad, ok) }
+        assert_raises(Age::Error) { Age::X25519.shared_secret(ok, bad) }
+        assert_raises(Age::Error) { Age::X25519.public_from_private(bad) }
+      end
     end
   end
 end
