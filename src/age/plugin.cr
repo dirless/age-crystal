@@ -454,7 +454,7 @@ module Age
         if text.bytesize > STDERR_TAIL
           text = String.new(text.to_slice[text.bytesize - STDERR_TAIL, STDERR_TAIL]).scrub
         end
-        ": #{text}"
+        ": #{MessageText.sanitize(text)}"
       end
     end
 
@@ -649,7 +649,20 @@ module Age
       # An `error` stanza body, made safe to interpolate even when the plugin
       # sent something that is not valid UTF-8.
       def self.body(message : Message) : String
-        String.new(message.body).scrub
+        sanitize(String.new(message.body))
+      end
+
+      # Mirrors Go's `term.Sanitize`: every control character (C0, DEL, C1)
+      # except newline and tab becomes U+FFFD, so plugin text cannot carry
+      # terminal escape sequences into an `Age::Error` message. Invalid UTF-8
+      # also becomes U+FFFD. Newlines are kept, as Go keeps them.
+      def self.sanitize(text : String) : String
+        String.build(text.bytesize) do |io|
+          text.scrub.each_char do |c|
+            control = c.ord < 0x20 || c.ord.in?(0x7f..0x9f)
+            io << (control && c != '\n' && c != '\t' ? '\uFFFD' : c)
+          end
+        end
       end
 
       # The error raised when a plugin asks for an interaction this client

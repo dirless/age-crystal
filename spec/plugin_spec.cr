@@ -54,6 +54,11 @@ private def write_stub(
   {script_path, capture_path}
 end
 
+# True when `text` is free of C0 (bar newline and tab), DEL and C1 controls.
+private def clean?(text : String) : Bool
+  text.each_char.none? { |c| (c.ord < 0x20 && c != '\n' && c != '\t') || c.ord.in?(0x7f..0x9f) }
+end
+
 # Hands out at most `@step` bytes per read, so a line has to survive being
 # buffered in pieces.
 private class TrickleMessageIO < IO
@@ -332,6 +337,48 @@ describe Age::Plugin do
 
         ex = assert_raises(Age::Error) { recipient.wrap(FILE_KEY) }
         assert ex.message.to_s.includes?("no such key"), ex.message.to_s
+      end
+    end
+
+    it "replaces terminal control characters in the plugin's error message" do
+      skip "sh not installed" unless SH
+      with_stub_dir do |dir|
+        hostile = "before\e]52;c;ZZZ\a mid\e[2J \u009b31m del\u007f tab\tnl\nafter"
+        error = Age::Plugin::Message.new("error", [] of String, hostile.to_slice)
+        script, _capture = write_stub(dir, "plugin", reply(error))
+        recipient = Age::Plugin::Recipient.new(script, "age1plugin1test")
+
+        ex = assert_raises(Age::Error) { recipient.wrap(FILE_KEY) }
+        text = ex.message.to_s
+        assert clean?(text), text.inspect
+        ["before", "mid", "31m", "del", "after", "\t", "\n"].each { |s| assert text.includes?(s), text }
+      end
+    end
+
+    it "replaces terminal control characters in a plugin interaction prompt" do
+      skip "sh not installed" unless SH
+      with_stub_dir do |dir|
+        request = Age::Plugin::Message.new("request-secret", [] of String, "pw\e]0;owned\a:\u009b".to_slice)
+        script, _capture = write_stub(dir, "plugin", reply(request))
+        recipient = Age::Plugin::Recipient.new(script, "age1plugin1test")
+
+        ex = assert_raises(Age::Error) { recipient.wrap(FILE_KEY) }
+        assert clean?(ex.message.to_s), ex.message.to_s.inspect
+        assert ex.message.to_s.includes?("owned"), ex.message.to_s
+      end
+    end
+
+    it "replaces terminal control characters in the stderr tail" do
+      skip "sh not installed" unless SH
+      with_stub_dir do |dir|
+        script, _ = write_stub(dir, "plugin", reply(Age::Plugin::Message.new("done")), exit_code: 3,
+          stderr_first: "printf 'visible\\033]52;c;ZZZ\\007 mid\\033[2J \\302\\233 del\\177 end\\n' >&2")
+        recipient = Age::Plugin::Recipient.new(script, "age1plugin1test")
+
+        ex = assert_raises(Age::Error) { recipient.wrap(FILE_KEY) }
+        text = ex.message.to_s
+        assert clean?(text), text.inspect
+        ["visible", "mid", "del", "end"].each { |s| assert text.includes?(s), text }
       end
     end
 
