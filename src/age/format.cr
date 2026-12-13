@@ -71,6 +71,14 @@ module Age
     # Cap on buffered header bytes, so hostile input cannot exhaust memory.
     MAX_HEADER_SIZE = 1 << 20
 
+    # Caps from age v1.4.0 internal/format (maxRecipientStanzas, maxStanzaArgs).
+    # Go allows the type plus 128 arguments on one stanza line.
+    MAX_STANZAS     = 1024
+    MAX_STANZA_ARGS =  128
+
+    # A full stanza body line: 48 bytes encode to 64 unpadded base64 columns.
+    BODY_COLUMNS = 64
+
     record Stanza, type : String, args : Array(String), body : Bytes
 
     # Serialises stanzas + MAC into the age header string (including the trailing newline).
@@ -102,6 +110,9 @@ module Age
       # from the rebuilt MAC input below. age forbids CR anywhere in a header, so
       # reject it up front; with LF-only input the rebuild is byte-exact.
       reject_cr(header)
+      # Go reads every header line, the footer included, with ReadBytes('\n') and
+      # fails at EOF, so a header must end in a newline (format.go Parse).
+      raise Age::Error.new("Invalid age header: missing trailing newline") unless header.ends_with?('\n')
 
       lines = header.lines(chomp: true)
       raise Age::Error.new("Invalid age header: missing magic line") if lines.empty?
@@ -110,40 +121,71 @@ module Age
       stanzas = [] of Stanza
       i = 1
 
-      while i < lines.size
-        line = lines[i]
-        break if line.starts_with?("---")
-
-        raise Age::Error.new("Expected stanza line starting with '->', got: #{line[0, 4]}") unless line.starts_with?("-> ")
-        parts = line[3..].split(' ')
-        raise Age::Error.new("Stanza missing type") if parts.empty?
-        type = parts[0]
-        args = parts[1..]
-
-        i += 1
-        body_lines = [] of String
-        while i < lines.size && !lines[i].starts_with?("->") && !lines[i].starts_with?("---")
-          body_lines << lines[i]
-          i += 1
-        end
-
-        body = b64_decode(body_lines.join)
-        stanzas << Stanza.new(type, args, body)
+      # Go peeks for the "--- " prefix to find the footer; any other line must open
+      # a stanza (format.go Parse / ReadStanza).
+      while i < lines.size && !lines[i].starts_with?("--- ")
+        raise Age::Error.new("Age header has more than #{MAX_STANZAS} recipient stanzas") if stanzas.size >= MAX_STANZAS
+        stanza, i = parse_stanza(lines, i)
+        stanzas << stanza
       end
 
-      raise Age::Error.new("Age header missing '---' footer") if i >= lines.size
+      raise Age::Error.new("Age header missing '--- ' footer") if i >= lines.size
+      raise Age::Error.new("Age header has no recipient stanzas") if stanzas.empty?
+      raise Age::Error.new("Invalid age header: data after footer") unless i == lines.size - 1
+      mac = parse_footer(lines[i])
 
-      footer = lines[i]
-      raise Age::Error.new("Invalid footer line") unless footer.starts_with?("--- ")
-      mac = b64_decode(footer[4..])
-
-      # Reconstruct the bytes the MAC was computed over: everything up to and including "--- "
+      # Reconstruct the bytes the MAC was computed over: everything up to and including "---"
       header_for_mac = String.build do |io|
         i.times { |k| io << lines[k] << '\n' }
         io << "---"
       end
 
       {stanzas, mac, header_for_mac}
+    end
+
+    # Parses the stanza opening at lines[i]; returns it and the next line index.
+    private def self.parse_stanza(lines : Array(String), i : Int32) : {Stanza, Int32}
+      line = lines[i]
+      raise Age::Error.new("Expected stanza line starting with '-> ', got: #{line[0, 4]}") unless line.starts_with?("-> ")
+      # splitArgs: type and args are all non-empty strings of bytes 33..126
+      # separated by single spaces, and a stanza needs at least a type.
+      parts = line.byte_slice(3).split(' ')
+      raise Age::Error.new("Stanza has too many arguments") if parts.size > MAX_STANZA_ARGS + 1
+      parts.each do |part|
+        raise Age::Error.new("Malformed stanza line: invalid type or argument") unless valid_string?(part)
+      end
+
+      i += 1
+      # Body lines are strict base64 of at most 48 bytes (64 columns); the body
+      # ends at the first line shorter than 64 columns, which may be empty
+      # (ReadStanza: "A stanza body always ends with a short line").
+      body = IO::Memory.new
+      loop do
+        raise Age::Error.new("Age header ended inside a stanza body") if i >= lines.size
+        body_line = lines[i]
+        i += 1
+        raise Age::Error.new("Malformed body line: too long") if body_line.bytesize > BODY_COLUMNS
+        body.write b64_decode(body_line)
+        break if body_line.bytesize < BODY_COLUMNS
+      end
+      {Stanza.new(parts[0], parts[1..], body.to_slice.dup), i}
+    end
+
+    # The footer is "--- " plus exactly one canonical base64 argument, a 32-byte
+    # MAC (format.go Parse).
+    private def self.parse_footer(footer : String) : Bytes
+      raise Age::Error.new("Invalid footer line") unless footer.starts_with?("--- ")
+      mac_text = footer.byte_slice(4)
+      raise Age::Error.new("Invalid footer line") unless valid_string?(mac_text)
+      mac = b64_decode(mac_text)
+      raise Age::Error.new("Invalid footer line: MAC must be 32 bytes") unless mac.size == 32
+      mac
+    end
+
+    # Go's isValidString: non-empty, every byte in 33..126.
+    private def self.valid_string?(s : String) : Bool
+      return false if s.empty?
+      s.to_slice.all? { |c| c >= 33_u8 && c <= 126_u8 }
     end
 
     private def self.reject_cr(header : String) : Nil
@@ -169,9 +211,9 @@ module Age
            data[pos + 1] == 45_u8 && # '-'
            data[pos + 2] == 45_u8 && # '-'
            data[pos + 3] == 32_u8    # ' '
-          header_end = nl < data.size ? nl + 1 : nl
-          body_start = nl < data.size ? nl + 1 : data.size
-          return {String.new(data[0, header_end]), data[body_start, data.size - body_start]}
+          # Go reads the footer with ReadBytes('\n'), so it must end in a newline.
+          raise Age::Error.new("Invalid age file: footer line has no trailing newline") if nl >= data.size
+          return {String.new(data[0, nl + 1]), data[nl + 1, data.size - nl - 1]}
         end
 
         pos = nl + 1
@@ -191,8 +233,6 @@ module Age
       loop do
         byte = io.read_byte
         if byte.nil?
-          # A final line without a newline can still be the footer.
-          break if footer_line?(header, line_start)
           raise Age::Error.new("Invalid age file: no '---' footer found")
         end
         raise Age::Error.new("Invalid age file: header too large") if header.size >= MAX_HEADER_SIZE

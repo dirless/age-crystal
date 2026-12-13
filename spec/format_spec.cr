@@ -98,11 +98,8 @@ describe Age::Format do
       assert_equal "PAYLOAD", String.new(body)
     end
 
-    it "accepts a footer with no trailing newline" do
-      data = "age-encryption.org/v1\n--- mac".to_slice
-      header, body = Age::Format.split(data)
-      assert header.ends_with?("--- mac")
-      assert_equal 0, body.size
+    it "rejects a footer with no trailing newline, as Go does" do
+      assert_raises(Age::Error) { Age::Format.split("age-encryption.org/v1\n--- mac".to_slice) }
     end
 
     it "raises when no footer line exists" do
@@ -137,6 +134,96 @@ describe Age::Format do
 
     it "rejects an invalid base64 body" do
       assert_raises(Age::Error) { Age::Format.parse_header("age-encryption.org/v1\n-> X25519 a\n!!!!\n--- mac\n") }
+    end
+  end
+
+  describe "strict stanza shapes (Go ReadStanza and splitArgs)" do
+    MAC = Age::Format.b64_encode(Bytes.new(32, 0x01_u8))
+
+    def hdr(*lines : String) : String
+      hdr_lines(lines.to_a)
+    end
+
+    def hdr_lines(lines : Array(String)) : String
+      (["age-encryption.org/v1"] + lines + ["--- #{MAC}"]).join("\n") + "\n"
+    end
+
+    def full_line : String
+      Age::Format.b64_encode(Bytes.new(48, 0x07_u8))
+    end
+
+    def reject(header : String)
+      assert_raises(Age::Error) { Age::Format.parse_header(header) }
+      assert_raises(Age::Error) { Age::Format.read_header(IO::Memory.new(header)) }
+    end
+
+    it "accepts the canonical shapes" do
+      stanzas, _, _ = Age::Format.parse_header(hdr("-> X a b", ""))
+      assert_equal 0, stanzas[0].body.size
+      stanzas, _, _ = Age::Format.parse_header(hdr("-> X a b", full_line, ""))
+      assert_equal 48, stanzas[0].body.size
+      stanzas, _, _ = Age::Format.parse_header(hdr("-> X a b", full_line, "AAAA"))
+      assert_equal 51, stanzas[0].body.size
+    end
+
+    it "requires the empty line after a body that is a multiple of 48 bytes" do
+      reject hdr("-> X a", full_line)
+    end
+
+    it "rejects an extra blank line after a short body" do
+      reject hdr("-> X a", "AAAA", "")
+      reject hdr("-> X a", "", "")
+    end
+
+    it "rejects a body line longer than 64 columns" do
+      reject hdr("-> X a", full_line + "AAAA", "")
+      reject hdr("-> X a", full_line + "A", "")
+    end
+
+    it "rejects a stanza with an empty type" do
+      reject hdr("-> ", "")
+    end
+
+    it "rejects doubled spaces, trailing spaces and tabs in arguments" do
+      reject hdr("-> X  a", "")
+      reject hdr("-> X a ", "")
+      reject hdr("-> X a\tb", "")
+      reject hdr("-> X 9\t", "")
+    end
+
+    it "rejects non-ASCII and control bytes in type and arguments" do
+      reject hdr("-> X \u00e9", "")
+      reject hdr("-> \u00e9 a", "")
+      reject hdr("-> X \u007f", "")
+    end
+
+    it "rejects a line other than a stanza or footer after a short body" do
+      reject hdr("-> X a", "AAAA", "stray")
+    end
+
+    it "rejects a header with no stanzas" do
+      reject "age-encryption.org/v1\n--- #{MAC}\n"
+    end
+
+    it "rejects a footer MAC that is not 32 bytes or has extra arguments" do
+      short = "age-encryption.org/v1\n-> X a\n\n--- #{Age::Format.b64_encode(Bytes.new(31))}\n"
+      reject short
+      reject "age-encryption.org/v1\n-> X a\n\n--- #{MAC} #{MAC}\n"
+    end
+
+    it "rejects a footer with no trailing newline" do
+      reject "age-encryption.org/v1\n-> X a\n\n--- #{MAC}"
+    end
+
+    it "caps stanzas at 1024 and arguments at 128, like Go" do
+      many_args = (["a"] * Age::Format::MAX_STANZA_ARGS).join(' ')
+      Age::Format.parse_header(hdr("-> X #{many_args}", ""))
+      reject hdr("-> X #{many_args} a", "")
+
+      stanzas = (["-> X a", ""] * Age::Format::MAX_STANZAS)
+      parsed, _, _ = Age::Format.parse_header(hdr_lines(stanzas))
+      assert_equal Age::Format::MAX_STANZAS, parsed.size
+      reject hdr_lines(stanzas + ["-> X a", ""])
     end
   end
 
@@ -186,8 +273,8 @@ describe Age::Format do
     it "accepts a header of exactly MAX_HEADER_SIZE and rejects one byte more" do
       footer = "--- #{Age::Format.b64_encode(Bytes.new(32, 0x01_u8))}\n"
       prefix = "age-encryption.org/v1\n-> X25519 "
-      fill = Age::Format::MAX_HEADER_SIZE - prefix.bytesize - 1 - footer.bytesize
-      exact = prefix + "a" * fill + "\n" + footer
+      fill = Age::Format::MAX_HEADER_SIZE - prefix.bytesize - 2 - footer.bytesize
+      exact = prefix + "a" * fill + "\n\n" + footer
       assert_equal Age::Format::MAX_HEADER_SIZE, exact.bytesize
 
       io = IO::Memory.new(exact + "PAYLOAD")
@@ -196,7 +283,7 @@ describe Age::Format do
       assert_equal "PAYLOAD", io.gets_to_end
 
       assert_raises_message(Age::Error, "header too large") do
-        Age::Format.read_header(IO::Memory.new(prefix + "a" * (fill + 1) + "\n" + footer))
+        Age::Format.read_header(IO::Memory.new(prefix + "a" * (fill + 1) + "\n\n" + footer))
       end
     end
   end
