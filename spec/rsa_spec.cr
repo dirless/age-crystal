@@ -176,6 +176,20 @@ private def rsa_mgf1(seed : Bytes, length : Int32) : Bytes
   output
 end
 
+# Masks *db* (lHash || PS || 0x01 || M) with a fixed seed into a k = 96 byte
+# OAEP block, so a spec can feed oaep_decrypt a block with a chosen defect.
+private def rsa_oaep_block(db : Bytes) : Bytes
+  seed = Bytes.new(32, 9_u8)
+  db_mask = rsa_mgf1(seed, db.size)
+  masked_db = Bytes.new(db.size)
+  db.size.times { |i| masked_db[i] = db[i] ^ db_mask[i] }
+  seed_mask = rsa_mgf1(masked_db, Age::SHA256::DIGEST_SIZE)
+  block = Bytes.new(1 + Age::SHA256::DIGEST_SIZE + db.size)
+  Age::SHA256::DIGEST_SIZE.times { |i| block[1 + i] = seed[i] ^ seed_mask[i] }
+  masked_db.copy_to(block + 1 + Age::SHA256::DIGEST_SIZE)
+  block
+end
+
 describe Age::RSA do
   describe ".oaep_encrypt" do
     it "matches the pinned 2048-bit vector for e = 65537" do
@@ -385,13 +399,13 @@ describe Age::RSA do
       block = Bytes.new(96)
       block[0] = 1_u8
 
-      assert_raises_message(Age::Error, "leading byte") do
+      assert_raises_message(Age::Error, "RSA OAEP decryption error") do
         Age::RSA.oaep_decrypt(rsa_hex(RSA_N_768), Bytes[1_u8], block, RSA_LABEL)
       end
     end
 
     it "rejects a label that differs from the one used to encrypt" do
-      assert_raises_message(Age::Error, "label hash") do
+      assert_raises_message(Age::Error, "RSA OAEP decryption error") do
         Age::RSA.oaep_decrypt(
           rsa_hex(RSA_N_768), rsa_hex(RSA_D_768), rsa_hex(RSA_CIPHER_768), "wrong label")
       end
@@ -400,27 +414,37 @@ describe Age::RSA do
     it "rejects a block with no 0x01 separator" do
       # A correct label hash, then a non-zero byte where the padding bytes
       # should be: there is no separator for the decoder to find.
-      k = 96
-      seed = Bytes.new(32, 9_u8)
-      message = "0123456789abcdef".to_slice
-      db = Bytes.new(k - 33)
+      db = Bytes.new(96 - 33)
       Age::SHA256.digest(RSA_LABEL.to_slice).copy_to(db)
+      message = "0123456789abcdef".to_slice
       message.copy_to(db + (db.size - message.size))
 
-      db_mask = rsa_mgf1(seed, db.size)
-      masked_db = Bytes.new(db.size)
-      db.size.times { |i| masked_db[i] = db[i] ^ db_mask[i] }
-      seed_mask = rsa_mgf1(masked_db, Age::SHA256::DIGEST_SIZE)
-      masked_seed = Bytes.new(Age::SHA256::DIGEST_SIZE)
-      masked_seed.size.times { |i| masked_seed[i] = seed[i] ^ seed_mask[i] }
-
-      block = Bytes.new(k)
-      masked_seed.copy_to(block + 1)
-      masked_db.copy_to(block + 1 + Age::SHA256::DIGEST_SIZE)
-
-      assert_raises_message(Age::Error, "separator") do
-        Age::RSA.oaep_decrypt(rsa_hex(RSA_N_768), Bytes[1_u8], block, RSA_LABEL)
+      assert_raises_message(Age::Error, "RSA OAEP decryption error") do
+        Age::RSA.oaep_decrypt(rsa_hex(RSA_N_768), Bytes[1_u8], rsa_oaep_block(db), RSA_LABEL)
       end
+    end
+
+    it "rejects a non-zero padding byte before the 0x01 separator" do
+      # PS must be all zero: a 0x01 that follows a stray non-zero byte is not
+      # a valid separator, even though a separator byte is present.
+      db = Bytes.new(96 - 33)
+      Age::SHA256.digest(RSA_LABEL.to_slice).copy_to(db)
+      db[40] = 0x30_u8
+      db[41] = 1_u8
+      "message".to_slice.copy_to(db + 42)
+
+      assert_raises_message(Age::Error, "RSA OAEP decryption error") do
+        Age::RSA.oaep_decrypt(rsa_hex(RSA_N_768), Bytes[1_u8], rsa_oaep_block(db), RSA_LABEL)
+      end
+    end
+
+    it "accepts a well-formed hand-built block" do
+      db = Bytes.new(96 - 33)
+      Age::SHA256.digest(RSA_LABEL.to_slice).copy_to(db)
+      db[41] = 1_u8
+      "message".to_slice.copy_to(db + 42)
+      plain = Age::RSA.oaep_decrypt(rsa_hex(RSA_N_768), Bytes[1_u8], rsa_oaep_block(db), RSA_LABEL)
+      assert_equal "message".to_slice, plain[0, 7]
     end
 
     it "rejects a zero private exponent and an unusable modulus" do

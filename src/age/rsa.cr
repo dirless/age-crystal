@@ -179,15 +179,17 @@ module Age
 
     # RFC 8017 section 7.1.2 step 3: EM = 0x00 || maskedSeed || maskedDB. Both
     # halves are unmasked with MGF1, the label hash is checked, and the message
-    # is everything after the 0x01 separator. Each failure has its own message
-    # rather than the single "decryption error" of the RFC, because this is a
-    # library and the caller benefits from knowing which check rejected the
-    # stanza.
+    # is everything after the 0x01 separator. Every check runs unconditionally,
+    # the separator search scans the whole block with mask arithmetic, and all
+    # failures collapse into one message at the end. Distinct errors or an early
+    # exit would be a Manger-style decryption oracle (RFC 8017 section 7.1.2
+    # note on a single "decryption error"). Only the message length, which the
+    # caller learns anyway from the result, depends on the separator position.
     private def self.oaep_decode(k : Int32, em : Bytes, label : String) : Bytes
       # k < 2 * hLen + 2 leaves no room for the label hash, separator and seed,
-      # which cannot happen for a modulus the size checks above accepted.
+      # which cannot happen for a modulus the size checks above accepted. k is
+      # public, so this is not an oracle.
       raise Error.new("RSA OAEP modulus is too small for SHA-256") if k < 2 * HASH_LEN + 2
-      raise Error.new("RSA OAEP leading byte is not zero") unless em[0] == 0_u8
 
       masked_seed = em[1, HASH_LEN]
       masked_db = em[1 + HASH_LEN, k - 1 - HASH_LEN]
@@ -200,22 +202,41 @@ module Age
       db = xor(masked_db, db_mask)
 
       begin
-        unless ConstantTime.eq(db[0, HASH_LEN], SHA256.digest(label.to_slice))
-          raise Error.new("RSA OAEP label hash mismatch")
-        end
+        # 0xFF while everything is valid, 0x00 once any check fails.
+        valid = zero_mask(em[0])
+        valid &= ConstantTime.eq_mask(db[0, HASH_LEN], SHA256.digest(label.to_slice))
 
         # DB = lHash || PS || 0x01 || M, where PS is zero or more 0x00 bytes.
-        index = HASH_LEN
-        while index < db.size && db[index] == 0
-          index += 1
+        # Scan all of it: the first 0x01 is the separator, and any byte before
+        # it must be zero.
+        found = 0_u8
+        index = 0
+        (HASH_LEN...db.size).each do |i|
+          byte = db[i]
+          is_one = zero_mask(byte ^ 1_u8)
+          is_zero = zero_mask(byte)
+          first = is_one & ~found
+          # Select i when this is the first separator, otherwise keep index.
+          first32 = 0_i32 &- (first & 1_u8).to_i32
+          index = (i & first32) | (index & ~first32)
+          # A byte that is neither 0 nor 1 before the separator is invalid.
+          valid &= found | is_one | is_zero
+          found |= is_one
         end
-        raise Error.new("RSA OAEP separator not found") if index >= db.size || db[index] != 1_u8
+        valid &= found
+
+        raise Error.new("RSA OAEP decryption error") if valid == 0_u8
 
         # A copy, because `db` is wiped below and the caller keeps the message.
         db[index + 1, db.size - index - 1].dup
       ensure
         Secure.zeroize(seed_mask, seed, db_mask, db)
       end
+    end
+
+    # 0xFF when *byte* is zero, 0x00 otherwise, without a branch.
+    private def self.zero_mask(byte : UInt8) : UInt8
+      ((byte.to_u32 &- 1_u32) >> 8).to_u8!
     end
 
     # RFC 8017 section 7.1.1 step 2: EM = 0x00 || maskedSeed || maskedDB, with
