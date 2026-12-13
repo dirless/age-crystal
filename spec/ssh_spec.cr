@@ -256,6 +256,10 @@ describe Age::SSH do
   end
 
   describe ".parse_public_key" do
+    it "rejects a line that is not valid UTF-8 with Age::Error" do
+      assert_raises(Age::Error) { Age::SSH.parse_public_key(String.new(Bytes[0x41, 0xff, 0xfe, 0x42])) }
+    end
+
     it "accepts an authorized_keys line and a bare base64 body" do
       wire = ssh_wire("ssh-ed25519", Random::Secure.random_bytes(32))
       body = Age::Format.b64_encode(wire)

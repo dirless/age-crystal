@@ -88,6 +88,7 @@ module Age
     # Returns the SSH wire encoding of a supported public key, which is the
     # canonical form the age stanza uses as tag input.
     def self.parse_public_key(public_key : String) : Bytes
+      raise Error.new("Invalid SSH public key: not valid UTF-8") unless public_key.valid_encoding?
       fields = public_key.strip.split(KEY_FIELDS)
       raise Error.new("Invalid SSH public key: empty") if fields.empty?
 

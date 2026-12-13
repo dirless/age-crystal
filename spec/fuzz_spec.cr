@@ -107,6 +107,111 @@ private def fuzz_oversized_stanza(rng : Random) : Bytes
   end.to_slice
 end
 
+# Any outcome is acceptable except an exception that is not an Age::Error. The
+# message carries the seed and the failing input so the case can be replayed.
+private def fuzz_guard(target : String, iteration : Int32, input : String, & : ->) : Nil
+  yield
+rescue Age::Error
+  nil
+rescue error
+  raise RuntimeError.new(
+    "#{target} leaked #{error.class} (seed 0x#{FUZZ_SEED.to_s(16)}, iteration #{iteration}): " \
+    "#{error.message} on #{input}", error)
+end
+
+private def fuzz_hex(data : Bytes) : String
+  head = data.size > 96 ? data[0, 96] : data
+  "#{head.hexstring}#{data.size > 96 ? "..." : ""} (#{data.size} bytes)"
+end
+
+# One of the four byte-level mutators above, chosen by the rng.
+private def fuzz_mutate(rng : Random, data : Bytes) : Bytes
+  case rng.rand(4)
+  when 0 then fuzz_bit_flips(rng, data)
+  when 1 then fuzz_truncate(rng, data)
+  when 2 then fuzz_line_edit(rng, data)
+  else        fuzz_non_utf8(rng, data)
+  end
+end
+
+FUZZ_STANZA_TYPES = %w[X25519 scrypt ssh-ed25519 ssh-rsa mlkem768x25519 p256tag p256tagv2 mlkem768p256tag mlkem768p256tagv2 grease]
+FUZZ_ARG_EDGES    = ["", "A", "AA", "AAA", "AAAA", "9\t", "-1", "0", "1", "21", "22", "31", "4294967296", "99999999999999999999", "a b", "\xff\xfe"]
+
+# Structural mutation of a stanza: type, arguments and body.
+private def fuzz_stanza(rng : Random, stanza : Age::Format::Stanza) : Age::Format::Stanza
+  type = stanza.type
+  args = stanza.args.dup
+  body = stanza.body
+  case rng.rand(8)
+  when 0
+    unless args.empty?
+      index = rng.rand(args.size)
+      args[index] = String.new(fuzz_bit_flips(rng, args[index].to_slice))
+    end
+  when 1
+    args.delete_at(rng.rand(args.size)) unless args.empty?
+  when 2
+    args.insert(rng.rand(args.size + 1), FUZZ_ARG_EDGES.sample(rng))
+  when 3
+    body = fuzz_bit_flips(rng, body)
+  when 4
+    body = fuzz_truncate(rng, body)
+  when 5
+    body = body + fuzz_bytes(rng, 64)
+  when 6
+    type = FUZZ_STANZA_TYPES.sample(rng)
+  else
+    args[rng.rand(args.size)] = FUZZ_ARG_EDGES.sample(rng) unless args.empty?
+  end
+  Age::Format::Stanza.new(type, args, body)
+end
+
+private def fuzz_describe(stanza : Age::Format::Stanza) : String
+  "stanza type=#{stanza.type.inspect} args=#{stanza.args.map { |arg| arg[0, 40] }.inspect} body=#{fuzz_hex(stanza.body)}"
+end
+
+# A deterministic Ed25519 key container and authorized_keys line (the curve
+# base point as the public key), built by hand so the spec needs no ssh-keygen.
+private def fuzz_ssh_string(io : IO, value : Bytes) : Nil
+  io.write_bytes(value.size.to_u32, IO::ByteFormat::BigEndian)
+  io.write(value)
+end
+
+private def fuzz_ssh_wire : Bytes
+  base_point = Bytes.new(32) { |i| i.zero? ? 0x58_u8 : 0x66_u8 }
+  io = IO::Memory.new
+  fuzz_ssh_string(io, "ssh-ed25519".to_slice)
+  fuzz_ssh_string(io, base_point)
+  io.to_slice
+end
+
+private def fuzz_ssh_container : Bytes
+  wire = fuzz_ssh_wire
+  base_point = Bytes.new(32) { |i| i.zero? ? 0x58_u8 : 0x66_u8 }
+  private_section = IO::Memory.new
+  private_section.write_bytes(0x01020304_u32, IO::ByteFormat::BigEndian)
+  private_section.write_bytes(0x01020304_u32, IO::ByteFormat::BigEndian)
+  fuzz_ssh_string(private_section, "ssh-ed25519".to_slice)
+  fuzz_ssh_string(private_section, base_point)
+  fuzz_ssh_string(private_section, Bytes.new(64) { |i| i < 32 ? (i + 1).to_u8 : base_point[i - 32] })
+  fuzz_ssh_string(private_section, "c".to_slice)
+  private_section.write(Bytes[1, 2, 3])
+  io = IO::Memory.new
+  io.write("openssh-key-v1\0".to_slice)
+  fuzz_ssh_string(io, "none".to_slice)
+  fuzz_ssh_string(io, "none".to_slice)
+  fuzz_ssh_string(io, Bytes.empty)
+  io.write_bytes(1_u32, IO::ByteFormat::BigEndian)
+  fuzz_ssh_string(io, wire)
+  fuzz_ssh_string(io, private_section.to_slice)
+  io.to_slice
+end
+
+private def fuzz_ssh_armor(blob : Bytes) : String
+  body = Base64.strict_encode(blob).scan(/.{1,70}/).map(&.[0]).join('\n')
+  "-----BEGIN OPENSSH PRIVATE KEY-----\n#{body}\n-----END OPENSSH PRIVATE KEY-----\n"
+end
+
 describe "Age.decrypt hostile input" do
   # Fails the current test unless the file is rejected as an Age::Error.
   def expect_rejection(file : Bytes, keypair : Age::Keypair, context : String) : Nil
@@ -166,6 +271,143 @@ describe "Age.decrypt hostile input" do
     rng = Random.new(FUZZ_SEED + 3)
     {(FUZZ_ITERATIONS // 10), 5}.max.times do |iteration|
       expect_rejection(fuzz_oversized_stanza(rng), keypair, "oversized stanza, iteration #{iteration}")
+    end
+  end
+
+  it "rejects mutated armored files, PEM text and base64 body alike" do
+    keypair = fuzz_keypair(4_u64)
+    rng = Random.new(FUZZ_SEED + 4)
+    plain = Bytes.new(3_000) { |i| (i * 7).to_u8! }
+    armored = Age.encrypt(plain, keypair.public_key, armor: true)
+    lines = String.new(armored).lines(chomp: true)
+    body = Base64.decode(lines[1..-2].join)
+
+    FUZZ_ITERATIONS.times do |iteration|
+      file = if rng.rand(2) == 0
+               fuzz_mutate(rng, armored)
+             else
+               # Mutate the decoded binary and re-armor it, so the base64 layer stays valid.
+               mutated = fuzz_mutate(rng, body)
+               wrapped = Base64.strict_encode(mutated).scan(/.{1,64}/).map(&.[0]).join('\n')
+               "#{lines.first}\n#{wrapped}\n#{lines.last}\n".to_slice
+             end
+      fuzz_guard("armored decrypt", iteration, fuzz_hex(file)) { Age.decrypt(file, keypair) }
+    end
+  end
+
+  it "rejects mutated headers in Format.split, parse_header and read_header" do
+    rng = Random.new(FUZZ_SEED + 5)
+    file_key = Bytes.new(16, &.to_u8)
+    stanzas = [
+      Age::X25519Recipient.new(fuzz_keypair(5_u64).public_key).wrap(file_key),
+      Age::ScryptRecipient.new("fuzz", 4).wrap(file_key),
+    ]
+    file = (Age::Format.write_header(stanzas, file_key) + "payload bytes here").to_slice
+
+    FUZZ_ITERATIONS.times do |iteration|
+      data = fuzz_mutate(rng, file)
+      input = fuzz_hex(data)
+      fuzz_guard("Format.split", iteration, input) { Age::Format.split(data) }
+      fuzz_guard("Format.parse_header", iteration, input) { Age::Format.parse_header(String.new(data)) }
+      fuzz_guard("Format.read_header", iteration, input) { Age::Format.read_header(IO::Memory.new(data)) }
+      random = fuzz_after_magic(rng)
+      fuzz_guard("Format.split random", iteration, fuzz_hex(random)) { Age::Format.split(random) }
+      fuzz_guard("Format.read_header random", iteration, fuzz_hex(random)) { Age::Format.read_header(IO::Memory.new(random)) }
+    end
+  end
+
+  it "rejects mutated plugin protocol messages in Plugin::Reader" do
+    rng = Random.new(FUZZ_SEED + 6)
+    stream = String.build do |io|
+      Age::Plugin::Framing.write(io, "add-recipient", ["age1abc"], Bytes.empty)
+      Age::Plugin::Framing.write(io, "recipient-stanza", ["0", "X25519", "AAAA"], Bytes.new(100, &.to_u8))
+      Age::Plugin::Framing.write(io, "done", [] of String, Bytes.empty)
+    end.to_slice
+
+    FUZZ_ITERATIONS.times do |iteration|
+      data = rng.rand(4) == 0 ? fuzz_bytes(rng, 300) : fuzz_mutate(rng, stream)
+      fuzz_guard("Plugin::Reader", iteration, fuzz_hex(data)) do
+        reader = Age::Plugin::Reader.new(IO::Memory.new(data), 4096)
+        # A message boundary is always consumed, so the loop ends at EOF (an Age::Error) at the latest.
+        (data.size + 1).times { reader.read_message }
+      end
+    end
+  end
+
+  it "rejects mutated ssh private keys, public keys and ssh stanzas" do
+    rng = Random.new(FUZZ_SEED + 7)
+    container = fuzz_ssh_container
+    pem = fuzz_ssh_armor(container)
+    wire = fuzz_ssh_wire
+    line = "ssh-ed25519 #{Base64.strict_encode(wire)} comment"
+    heavy = {FUZZ_ITERATIONS // 4, 20}.max
+
+    FUZZ_ITERATIONS.times do |iteration|
+      text = if rng.rand(2) == 0
+               String.new(fuzz_mutate(rng, pem.to_slice))
+             else
+               fuzz_ssh_armor(fuzz_mutate(rng, container))
+             end
+      fuzz_guard("SSH.parse_private_key", iteration, text.to_slice.hexstring[0, 192]) { Age::SSH.parse_private_key(text) }
+      public_line = String.new(fuzz_mutate(rng, rng.rand(2) == 0 ? line.to_slice : Base64.strict_encode(wire).to_slice))
+      fuzz_guard("SSH.parse_public_key", iteration, public_line.to_slice.hexstring[0, 192]) { Age::SSH.parse_public_key(public_line) }
+    end
+
+    identity = Age::SSH::Identity.new(pem)
+    file_key = Bytes.new(16, &.to_u8)
+    base = Age::SSH::Recipient.new(line).wrap(file_key)
+    heavy.times do |iteration|
+      stanza = fuzz_stanza(rng, base)
+      fuzz_guard("SSH::Identity#unwrap", iteration, fuzz_describe(stanza)) { identity.unwrap([stanza]) }
+    end
+  end
+
+  it "rejects mutated scrypt stanzas through a capped ScryptIdentity" do
+    rng = Random.new(FUZZ_SEED + 8)
+    file_key = Bytes.new(16, &.to_u8)
+    base = Age::ScryptRecipient.new("fuzz", 4).wrap(file_key)
+    identity = Age::ScryptIdentity.new("fuzz", 10)
+    # Every edge value is also tried on its own, so none depends on the rng.
+    FUZZ_ARG_EDGES.each_with_index do |edge, index|
+      stanza = Age::Format::Stanza.new("scrypt", [base.args[0], edge], base.body)
+      fuzz_guard("ScryptIdentity edge log_n #{edge.inspect}", index, fuzz_describe(stanza)) { identity.unwrap([stanza]) }
+    end
+
+    {FUZZ_ITERATIONS // 4, 20}.max.times do |iteration|
+      stanza = fuzz_stanza(rng, base)
+      list = [stanza]
+      list << stanza if rng.rand(8) == 0
+      fuzz_guard("ScryptIdentity#unwrap", iteration, fuzz_describe(stanza)) { identity.unwrap(list) }
+    end
+  end
+
+  it "rejects mutated stanzas of the post-quantum and tagged types" do
+    rng = Random.new(FUZZ_SEED + 9)
+    file_key = Bytes.new(16, &.to_u8)
+    scalar = Age::Bech32.encode("age-secret-key-tag-", Bytes.new(32) { |i| (i + 1).to_u8 }).upcase
+    seed = Bytes.new(32) { |i| (i + 9).to_u8 }
+    tagpq = Age::Bech32.encode("age-secret-key-tagpq-", seed).upcase
+
+    pq = Age::MLKEM768X25519Identity.new(Age.keygen_pq.secret_key.value)
+    v1 = Age::P256TagIdentity.new(scalar)
+    v2 = Age::P256TagV2Identity.new(scalar)
+    hybrid = Age::MLKEM768P256TagV2Identity.new(tagpq)
+    cases = [
+      {"mlkem768x25519", pq.as(Age::Identity), Age::MLKEM768X25519Recipient.new(pq.public_key).wrap(file_key)},
+      {"p256tag", v1.as(Age::Identity), Age::P256TagRecipient.new(v1.public_key).wrap(file_key)},
+      {"p256tagv2", v2.as(Age::Identity), Age::P256TagV2Recipient.new(v2.public_key).wrap(file_key)},
+      {"mlkem768p256tagv2", hybrid.as(Age::Identity), Age::MLKEM768P256TagV2Recipient.new(hybrid.public_key).wrap(file_key)},
+    ]
+    # v2 identities also take the legacy stanza, and the legacy identity must skip v2.
+    cases << {"p256tagv2 identity, p256tag stanza", v2.as(Age::Identity), cases[1][2]}
+    cases << {"p256tag identity, p256tagv2 stanza", v1.as(Age::Identity), cases[2][2]}
+
+    cases.each do |name, identity, base|
+      fuzz_guard("#{name} unmutated", 0, fuzz_describe(base)) { identity.unwrap([base]) }
+      {FUZZ_ITERATIONS // 8, 10}.max.times do |iteration|
+        stanza = fuzz_stanza(rng, base)
+        fuzz_guard("#{name} unwrap", iteration, fuzz_describe(stanza)) { identity.unwrap([stanza]) }
+      end
     end
   end
 end
