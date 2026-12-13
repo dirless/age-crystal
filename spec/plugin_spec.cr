@@ -286,7 +286,7 @@ describe Age::Plugin do
 
   describe "Recipient" do
     it "wraps a file key through recipient-v1" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         expected = Age::Format::Stanza.new("X25519", ["abc"], Bytes.new(32, 3_u8))
         script, capture = write_stub(dir, "plugin", reply(stanza("X25519", ["abc"], expected.body)))
@@ -303,7 +303,7 @@ describe Age::Plugin do
     end
 
     it "returns every stanza from wrap_all" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         first = Age::Format::Stanza.new("X25519", ["one"], Bytes.new(32, 1_u8))
         second = Age::Format::Stanza.new("tag", ["two"], Bytes.new(16, 2_u8))
@@ -319,7 +319,7 @@ describe Age::Plugin do
     end
 
     it "raises when the plugin returns no stanza" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         script, _ = write_stub(dir, "plugin", reply(Age::Plugin::Message.new("done")))
         recipient = Age::Plugin::Recipient.new(script, "age1plugin1test")
@@ -329,7 +329,7 @@ describe Age::Plugin do
     end
 
     it "raises the plugin's own error message" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         error = Age::Plugin::Message.new("error", [] of String, "no such key".to_slice)
         script, _capture = write_stub(dir, "plugin", reply(error))
@@ -341,7 +341,7 @@ describe Age::Plugin do
     end
 
     it "replaces terminal control characters in the plugin's error message" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         hostile = "before\e]52;c;ZZZ\a mid\e[2J \u009b31m del\u007f tab\tnl\nafter"
         error = Age::Plugin::Message.new("error", [] of String, hostile.to_slice)
@@ -356,7 +356,7 @@ describe Age::Plugin do
     end
 
     it "replaces terminal control characters in a plugin interaction prompt" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         request = Age::Plugin::Message.new("request-secret", [] of String, "pw\e]0;owned\a:\u009b".to_slice)
         script, _capture = write_stub(dir, "plugin", reply(request))
@@ -369,7 +369,7 @@ describe Age::Plugin do
     end
 
     it "replaces terminal control characters in the stderr tail" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         script, _ = write_stub(dir, "plugin", reply(Age::Plugin::Message.new("done")), exit_code: 3,
           stderr_first: "printf 'visible\\033]52;c;ZZZ\\007 mid\\033[2J \\302\\233 del\\177 end\\n' >&2")
@@ -383,7 +383,7 @@ describe Age::Plugin do
     end
 
     it "answers an unknown plugin message with unsupported" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         unknown = Age::Plugin::Message.new("grease-deadbeef")
         stanzas = stanza("X25519", ["abc"], Bytes.new(32, 3_u8))
@@ -396,7 +396,7 @@ describe Age::Plugin do
     end
 
     it "refuses an interactive request instead of hanging" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         request = Age::Plugin::Message.new("request-secret", [] of String, "passphrase".to_slice)
         script, _capture = write_stub(dir, "plugin", reply(request))
@@ -408,7 +408,7 @@ describe Age::Plugin do
     end
 
     it "reports a nonzero exit with the stderr tail" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         script, _ = write_stub(dir, "plugin", reply(Age::Plugin::Message.new("done")), exit_code: 3, stderr_text: "boom")
         recipient = Age::Plugin::Recipient.new(script, "age1plugin1test")
@@ -420,7 +420,7 @@ describe Age::Plugin do
     end
 
     it "survives a plugin that writes 1 MiB to stderr and succeeds" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         expected = Age::Format::Stanza.new("X25519", ["abc"], Bytes.new(32, 3_u8))
         script, _ = write_stub(dir, "plugin", reply(stanza("X25519", ["abc"], expected.body)),
@@ -433,7 +433,7 @@ describe Age::Plugin do
     end
 
     it "reports the tail, not the head, of a flood of stderr" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         script, _ = write_stub(dir, "plugin", reply(Age::Plugin::Message.new("done")),
           exit_code: 3, stderr_first: "echo HEADMARK >&2; head -c 1048576 /dev/zero | tr '\\0' 'x' >&2",
@@ -452,7 +452,7 @@ describe Age::Plugin do
     end
 
     it "rejects a malformed reply" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         script, _ = write_stub(dir, "plugin", "this is not a message\n".to_slice)
         recipient = Age::Plugin::Recipient.new(script, "age1plugin1test")
@@ -462,7 +462,7 @@ describe Age::Plugin do
     end
 
     it "raises on a duplicate file key" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         script, _ = write_stub(dir, "plugin", reply(
           Age::Plugin::Message.new("file-key", ["0"], FILE_KEY),
@@ -475,7 +475,7 @@ describe Age::Plugin do
     end
 
     it "reports a plugin killed by a signal" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         reply_path = File.join(dir, "reply")
         File.write(reply_path, reply(Age::Plugin::Message.new("done")))
@@ -501,7 +501,7 @@ describe Age::Plugin do
 
   describe "Identity" do
     it "unwraps a file key through identity-v1" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         script, capture = write_stub(dir, "plugin", reply(
           Age::Plugin::Message.new("file-key", ["0"], FILE_KEY),
@@ -520,7 +520,7 @@ describe Age::Plugin do
     end
 
     it "returns nil when the plugin has no file key" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         script, _ = write_stub(dir, "plugin", reply(Age::Plugin::Message.new("done")))
         identity = Age::Plugin::Identity.new(script, "AGE-PLUGIN-TEST-1XYZ")
@@ -530,7 +530,7 @@ describe Age::Plugin do
     end
 
     it "raises on a malformed file-key index" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         script, _ = write_stub(dir, "plugin", reply(
           Age::Plugin::Message.new("file-key", ["1"], FILE_KEY),
@@ -543,7 +543,7 @@ describe Age::Plugin do
     end
 
     it "raises on a file key of the wrong size" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         script, _ = write_stub(dir, "plugin", reply(
           Age::Plugin::Message.new("file-key", ["0"], Bytes.new(15, 0_u8)),
@@ -556,7 +556,7 @@ describe Age::Plugin do
     end
 
     it "raises when the plugin reports an error" do
-      skip "sh not installed" unless SH
+      skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
         error = Age::Plugin::Message.new("error", [] of String, "wrong key".to_slice)
         script, _ = write_stub(dir, "plugin", reply(error))

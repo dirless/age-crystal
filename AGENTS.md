@@ -18,7 +18,7 @@ AGE_FUZZ_ITERATIONS=20000 crystal spec spec/fuzz_spec.cr   # long fuzz corpus (n
 crystal build --release -o /tmp/age-bench bench/bench.cr && /tmp/age-bench   # hot-path latency
 AGE_BENCH_MAX_US="X25519 scalarmult=80;encrypt 1 MiB=4000" /tmp/age-bench    # opt-in regression gate
 crystal spec spec/interop_spec.cr   # single file
-AGE_REQUIRE_CLI=1 crystal spec spec/interop_spec.cr spec/armor_spec.cr spec/integration_spec.cr spec/ssh_spec.cr spec/mlkem768x25519_spec.cr spec/p256tagv2_spec.cr spec/mlkem768p256tagv2_spec.cr   # live-CLI specs, fail instead of skip (needs age v1.4.0 on PATH, as CI pins; the first five alone need only >= 1.3.0)
+AGE_REQUIRE_CLI=1 crystal spec spec/interop_spec.cr spec/armor_spec.cr spec/integration_spec.cr spec/ssh_spec.cr spec/mlkem768x25519_spec.cr spec/p256tagv2_spec.cr spec/mlkem768p256tagv2_spec.cr spec/plugin_spec.cr   # live-CLI specs, fail instead of skip (needs age v1.4.0 on PATH, as CI pins; the first five alone need only >= 1.3.0)
 crystal build --no-codegen src/age-crystal.cr   # fast type check, no binary
 crystal tool format --check         # CI lint step
 ameba                               # CI lint step; see below for the shard-pinned binary

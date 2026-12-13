@@ -147,6 +147,11 @@ describe Age::HMAC do
         Age::HMAC.digest(key, Bytes.new(50, 0xcd_u8)).hexstring
     end
 
+    it "matches RFC 4231 test case 5 (output truncated to 128 bits)" do
+      mac = Age::HMAC.digest(Bytes.new(20, 0x0c_u8), "Test With Truncation".to_slice)
+      assert_equal "a3b6167473100ee06e0c796c2955552b", mac[0, 16].hexstring
+    end
+
     it "matches RFC 4231 test case 6" do
       assert_equal "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
         Age::HMAC.digest(Bytes.new(131, 0xaa_u8), "Test Using Larger Than Block-Size Key - Hash Key First".to_slice).hexstring
