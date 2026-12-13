@@ -274,6 +274,18 @@ describe Age::MLKEM768 do
       assert_raises(Age::Error) { Age::MLKEM768.decapsulate(Bytes.new(2399), MLKEM_KAT_CT.hexbytes) }
     end
 
+    it "rejects a decapsulation key with a corrupted stored hash" do
+      _ek, dk = Age::MLKEM768.generate(MLKEM_KAT_D.hexbytes + MLKEM_KAT_Z.hexbytes)
+      dk[Age::MLKEM768::K * Age::MLKEM768::POLY_BYTES_12 + Age::MLKEM768::PUBLIC_KEY_SIZE] ^= 0x01_u8
+      assert_raises(Age::Error) { Age::MLKEM768.decapsulate(dk, MLKEM_KAT_CT.hexbytes) }
+    end
+
+    it "rejects a decapsulation key with a corrupted embedded encapsulation key" do
+      _ek, dk = Age::MLKEM768.generate(MLKEM_KAT_D.hexbytes + MLKEM_KAT_Z.hexbytes)
+      dk[Age::MLKEM768::K * Age::MLKEM768::POLY_BYTES_12 + 7] ^= 0x01_u8
+      assert_raises(Age::Error) { Age::MLKEM768.decapsulate(dk, MLKEM_KAT_CT.hexbytes) }
+    end
+
     it "rejects a ciphertext of the wrong length" do
       _ek, dk = Age::MLKEM768.generate(MLKEM_KAT_D.hexbytes + MLKEM_KAT_Z.hexbytes)
       assert_raises(Age::Error) { Age::MLKEM768.decapsulate(dk, Bytes.new(1087)) }

@@ -631,6 +631,16 @@ module Age
       h = dk[K * POLY_BYTES_12 + PUBLIC_KEY_SIZE, 32]
       z = dk[K * POLY_BYTES_12 + PUBLIC_KEY_SIZE + 32, 32]
 
+      # FIPS 203 section 7.3 decapsulation key check: H(ek) must equal the
+      # stored hash. ek and h are public, so this branch is not a leak. The
+      # modulus check on the embedded ek is public too. The coefficients of
+      # dk_pke (the secret s vector) are deliberately not range checked:
+      # section 7.3 does not ask for it and a branch on them would leak.
+      unless ConstantTime.eq(SHA3::SHA3256.digest(ek_pke), h)
+        raise Error.new("ML-KEM-768 decapsulation key hash does not match its encapsulation key")
+      end
+      check_encapsulation_key(ek_pke)
+
       message_poly = ZERO_POLY
       message = Bytes.new(MESSAGE_SIZE)
       # (K', r') <- G(m' || h). Both halves are secret, so the buffers are
