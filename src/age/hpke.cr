@@ -347,7 +347,10 @@ module Age
         # pkR is deserialized to a point and serialised again uncompressed, as
         # RFC 9180 section 7.1.1 requires for SerializePublicKey. A caller that
         # already holds that encoding passes it in and skips the repeat.
-        pk = pk_recipient || Age::P256.decompress(recipient)
+        # A caller-supplied pk_recipient is normalised too: a 33-byte compressed
+        # key would otherwise enter kem_context as is and silently break
+        # interop. decompress returns a validated 65-byte copy for either form.
+        pk = Age::P256.decompress(pk_recipient || recipient)
 
         generated = ephemeral_private.nil?
         private_key : Bytes
@@ -385,7 +388,11 @@ module Age
         # A caller whose private key never changes hands the uncompressed
         # recipient encoding in, which saves a scalar multiplication and a
         # decompression on every decapsulation.
-        pk = pk_recipient || Age::P256.decompress(Age::P256.public_from_private(private_key))
+        pk = if given = pk_recipient
+               Age::P256.decompress(given)
+             else
+               Age::P256.decompress(Age::P256.public_from_private(private_key))
+             end
         dh = Age::P256.shared_secret(private_key, pk_ephemeral)
         extract_and_expand(dh, HPKE.concat(enc, pk))
       end
@@ -757,10 +764,6 @@ module Age
       MLKEM_CIPHERTEXT_SIZE = MLKEM768::CIPHERTEXT_SIZE
       POINT_SIZE            = 65
 
-      # More than enough: each candidate is out of range with probability
-      # about 2^-32.
-      MAX_SCALAR_CANDIDATES = 16
-
       LABEL = "MLKEM768-P256"
 
       def self.suite_id : Bytes
@@ -787,7 +790,10 @@ module Age
             mlkem_seed = stream.squeeze(MLKEM768::SEED_SIZE)
             scalar = Bytes.new(0)
             point = Bytes.new(0)
-            MAX_SCALAR_CANDIDATES.times do
+            # Unbounded, like filippo.io/hpke v0.4.0 pq.go (`for { s.Read(seedT);
+            # NewPrivateKey ...}`): each candidate is out of range with
+            # probability about 2^-32, so this ends almost immediately.
+            loop do
               candidate = stream.squeeze(32)
               begin
                 point = Age::P256.uncompressed_from_private(candidate)
@@ -797,10 +803,6 @@ module Age
                 # Out of range: the next 32 bytes of the stream are the next candidate.
                 Secure.zeroize(candidate)
               end
-            end
-            if scalar.empty?
-              Secure.zeroize(mlkem_seed)
-              raise Error.new("MLKEM768-P256 seed expansion found no valid P-256 scalar")
             end
             @p256_private = scalar
             @p256_public = point

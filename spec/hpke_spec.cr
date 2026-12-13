@@ -72,6 +72,47 @@ describe Age::HPKE do
       assert_equal HPKE_RFC_ENC, enc.hexstring
     end
 
+    it "normalises a compressed pk_recipient passed alongside the recipient" do
+      compressed = Age::P256.compress(HPKE_RFC_PK_R.hexbytes)
+      shared_secret, enc = Age::HPKE::P256Suite.encap(compressed, HPKE_RFC_SK_E.hexbytes, compressed)
+      assert_equal HPKE_RFC_SHARED_SECRET, shared_secret.hexstring
+      assert_equal HPKE_RFC_ENC, enc.hexstring
+      decapped = Age::HPKE::P256Suite.decap(enc, HPKE_RFC_SK_R.hexbytes, compressed)
+      assert_equal HPKE_RFC_SHARED_SECRET, decapped.hexstring
+    end
+
+    it "seals to a compressed key exactly like the uncompressed key" do
+      private_key, uncompressed = Age::HPKE::P256Suite.derive_keypair("compressed-seal".to_slice)
+      compressed = Age::P256.compress(uncompressed)
+      info = "info".to_slice
+      plaintext = Bytes.new(16, 7_u8)
+      enc, ciphertext = Age::HPKE::P256Suite.seal(compressed, info, Bytes.new(0), plaintext, compressed)
+      assert_equal plaintext.hexstring,
+        Age::HPKE::P256Suite.open(enc, private_key, info, Bytes.new(0), ciphertext, compressed).hexstring
+      assert_equal plaintext.hexstring,
+        Age::HPKE::P256Suite.open(enc, private_key, info, Bytes.new(0), ciphertext, uncompressed).hexstring
+    end
+
+    it "rejects a 33-byte recipient whose x is not on the curve" do
+      bad = nil
+      (1..255).each do |x|
+        candidate = Bytes.new(33)
+        candidate[0] = 0x02_u8
+        candidate[32] = x.to_u8
+        begin
+          Age::P256.decompress(candidate)
+        rescue Age::Error
+          bad = candidate
+          break
+        end
+      end
+      bad || flunk "no off-curve x found"
+      assert_raises(Age::Error) { Age::HPKE::P256Suite.encap(bad, HPKE_RFC_SK_E.hexbytes) }
+      assert_raises(Age::Error) { Age::HPKE::P256Suite.encap(HPKE_RFC_PK_R.hexbytes, HPKE_RFC_SK_E.hexbytes, bad) }
+      assert_raises(Age::Error) { Age::HPKE::P256Suite.decap(HPKE_RFC_ENC.hexbytes, HPKE_RFC_SK_R.hexbytes, bad) }
+      assert_raises(Age::Error) { Age::HPKE::P256Suite.encap(Bytes.new(34), HPKE_RFC_SK_E.hexbytes) }
+    end
+
     it "rejects an encapsulated key of the wrong length" do
       assert_raises(Age::Error) { Age::HPKE::P256Suite.decap(Bytes.new(64), HPKE_RFC_SK_R.hexbytes) }
     end
