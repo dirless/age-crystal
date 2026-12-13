@@ -121,7 +121,8 @@ armored files too.
 ### SSH recipients and identities
 
 SSH keys work in both directions for `ssh-ed25519` and `ssh-rsa` (2048 bits or
-more). Encrypt to a public key, decrypt with the matching OpenSSH private key:
+more to encrypt, 1024 bits or more to decrypt, like the Go CLI). Encrypt to a
+public key, decrypt with the matching OpenSSH private key:
 
 ```crystal
 sealed = Age.encrypt("hello", Age::SSH::Recipient.new(File.read("id_ed25519.pub")))

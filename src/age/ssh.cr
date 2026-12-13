@@ -32,6 +32,9 @@ module Age
     KEY_FIELDS = /\s+/
 
     RSA_MIN_BITS = 2048
+    # Decryption floor, matching crypto/rsa's default (GODEBUG rsa1024min):
+    # Go refuses to encrypt below 2048 bits but still opens older 1024-bit files.
+    RSA_MIN_DECRYPT_BITS = 1024
 
     # OpenSSH private key armor and container markers.
     PRIVATE_KEY_BEGIN = "-----BEGIN OPENSSH PRIVATE KEY-----"
@@ -465,9 +468,10 @@ module Age
           @ed25519_tweak = HKDF.sha256(
             Bytes.empty, @public_wire, ED25519_INFO.to_slice, ChaCha20Poly1305::KEY_SIZE)
         when RSA_TYPE
-          # The same floor the encryption side enforces, so a key too weak to
-          # encrypt to is also too weak to decrypt with.
-          raise Error.new("RSA key size is too small") if RSA.bit_length(@rsa_modulus) < RSA_MIN_BITS
+          # Lower than the encryption floor on purpose: Go only refuses to
+          # encrypt below 2048 bits, and crypto/rsa itself stops at 1024, so a
+          # legacy 1024 to 2047 bit key can still open files that exist.
+          raise Error.new("RSA key size is too small") if RSA.bit_length(@rsa_modulus) < RSA_MIN_DECRYPT_BITS
           unless parsed.prime_p.empty? || parsed.prime_q.empty? || parsed.iqmp.empty?
             # Kept for the lifetime of the identity so a decryption does not
             # re-parse the key. It is checked against the modulus before use and
@@ -541,8 +545,11 @@ module Age
       end
 
       # An ssh-rsa stanza carries only the recipient tag; the body is the file
-      # key OAEP encrypted to the RSA public key. The tag already identifies
-      # the key, so a failed decode is a corrupt stanza and the error surfaces.
+      # key OAEP encrypted to the RSA public key. The tag is only a 4-byte
+      # hint and can collide with another of the user's keys, so, as in Go
+      # (ErrIncorrectIdentity, pinned by TestSSHRSAFingerprintCollision), an
+      # OAEP failure after a matching tag skips the stanza and a later one may
+      # still match. Wrong argument count and a malformed tag stay hard errors.
       private def unwrap_rsa(stanzas : Array(Format::Stanza)) : Bytes?
         stanzas.each do |stanza|
           next unless stanza.type == RSA_TYPE
@@ -550,7 +557,11 @@ module Age
           raise Error.new("ssh-rsa stanza must have exactly one argument") unless stanza.args.size == 1
           next unless tag_matches?(stanza.args[0])
 
-          return RSA.oaep_decrypt(@rsa_modulus, @rsa_private_exponent, stanza.body, RSA_INFO, @rsa_crt)
+          begin
+            return RSA.oaep_decrypt(@rsa_modulus, @rsa_private_exponent, stanza.body, RSA_INFO, @rsa_crt)
+          rescue Error
+            next
+          end
         end
         nil
       end

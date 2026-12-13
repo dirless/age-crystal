@@ -26,7 +26,8 @@ module Age
     # allows, and 8192 bits is where schoolbook arithmetic stops being worth the
     # wait. Key-size policy belongs to the caller: a 512-bit modulus can be
     # factored publicly, and this module accepts it anyway. Only ssh.cr
-    # enforces a floor (RSA_MIN_BITS = 2048) on the keys it hands in.
+    # enforces a floor on the keys it hands in (2048 bits to encrypt, 1024 to
+    # decrypt, like Go).
     MIN_BITS =  512
     MAX_BITS = 8192
 

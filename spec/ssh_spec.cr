@@ -137,6 +137,18 @@ private def age_encrypt_to(private_key_path : String, plaintext : String) : Byte
   File.read(out_path).to_slice
 end
 
+# Wraps the file key to an RSA public key with e = 65537 and no size floor, the
+# way an old age release would have for a 1024-bit key.
+private class LegacyRsaRecipient < Age::Recipient
+  def initialize(@modulus : Bytes, @tag : String)
+  end
+
+  def wrap(file_key : Bytes) : Age::Format::Stanza
+    Age::Format::Stanza.new("ssh-rsa", [@tag],
+      Age::RSA.oaep_encrypt(@modulus, Bytes[1, 0, 1], file_key, Age::SSH::RSA_INFO))
+  end
+end
+
 # Generates a throwaway key in a fresh directory and yields the private key path.
 private def with_ssh_keygen(type : String, bits : Int32?, passphrase : String, &)
   dir = File.join(Dir.tempdir, "age-ssh-#{Random::Secure.hex(8)}")
@@ -640,12 +652,68 @@ describe Age::SSH do
       end
     end
 
-    it "rejects an RSA key below the supported size" do
+    it "rejects an RSA key below the decryption floor" do
+      outer = rsa_wire(Bytes[1, 0, 1], zero_padded(RSA_MODULUS_BODY[0, 96], 1))
+      blob = rsa_private_section(zero_padded(RSA_MODULUS_BODY[0, 96], 1), Bytes[1, 0, 1])
+      error = assert_raises(Age::Error) { Age::SSH::Identity.new(handmade_container(outer, blob)) }
+      assert_match(/too small/, error.message.to_s)
+    end
+  end
+
+  describe "ssh-rsa stanza matching" do
+    it "skips a colliding stanza with a garbage body and finds the real one" do
+      skip_cli "ssh-keygen not installed" unless Process.find_executable("ssh-keygen")
+
+      with_ssh_keygen("rsa", 2048, "") do |path|
+        recipient = Age::SSH::Recipient.new(File.read("#{path}.pub"))
+        identity = Age::SSH::Identity.new(File.read(path))
+        real_tag = Age::SSH.tag(Age::SSH.canonical_rsa_wire(Age::SSH.parse_public_key(File.read("#{path}.pub"))))
+        garbage = Age::StanzaRecipient.new("ssh-rsa", [real_tag], Random::Secure.random_bytes(256))
+        short = Age::StanzaRecipient.new("ssh-rsa", [real_tag], Random::Secure.random_bytes(10))
+
+        ciphertext = Age.encrypt("collision", [garbage, short, recipient] of Age::Recipient)
+        assert_equal "collision", Age.decrypt_string(ciphertext, identity)
+      end
+    end
+
+    it "reports no match when the only stanza with a matching tag does not decrypt" do
+      skip_cli "ssh-keygen not installed" unless Process.find_executable("ssh-keygen")
+
+      with_ssh_keygen("rsa", 2048, "") do |path|
+        identity = Age::SSH::Identity.new(File.read(path))
+        real_tag = Age::SSH.tag(Age::SSH.canonical_rsa_wire(Age::SSH.parse_public_key(File.read("#{path}.pub"))))
+        garbage = Age::StanzaRecipient.new("ssh-rsa", [real_tag], Random::Secure.random_bytes(256))
+
+        ciphertext = Age.encrypt("collision", garbage)
+        error = assert_raises(Age::Error) { Age.decrypt(ciphertext, identity) }
+        assert_equal identity.no_match_message, error.message
+      end
+    end
+
+    it "still raises for an ssh-rsa stanza with the wrong argument count" do
+      skip_cli "ssh-keygen not installed" unless Process.find_executable("ssh-keygen")
+
+      with_ssh_keygen("rsa", 2048, "") do |path|
+        identity = Age::SSH::Identity.new(File.read(path))
+        stanza = Age::Format::Stanza.new("ssh-rsa", ["AAAAAA", "AAAAAA"], Bytes.new(256))
+        assert_raises(Age::Error) { identity.unwrap([stanza]) }
+      end
+    end
+
+    it "decrypts with a 1024-bit key but the recipient refuses to encrypt to it" do
       skip_cli "ssh-keygen not installed" unless Process.find_executable("ssh-keygen")
 
       with_ssh_keygen("rsa", 1024, "") do |path|
-        error = assert_raises(Age::Error) { Age::SSH::Identity.new(File.read(path)) }
+        error = assert_raises(Age::Error) { Age::SSH::Recipient.new(File.read("#{path}.pub")).wrap(Bytes.new(16)) }
         assert_match(/too small/, error.message.to_s)
+
+        parsed = Age::SSH.parse_private_key(File.read(path))
+        wire = Age::SSH.canonical_rsa_wire(Age::SSH.parse_public_key(File.read("#{path}.pub")))
+        legacy = LegacyRsaRecipient.new(parsed.modulus, Age::SSH.tag(wire))
+        ciphertext = Age.encrypt("legacy 1024", legacy)
+
+        identity = Age::SSH::Identity.new(File.read(path))
+        assert_equal "legacy 1024", Age.decrypt_string(ciphertext, identity)
       end
     end
   end
