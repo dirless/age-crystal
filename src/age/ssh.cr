@@ -446,7 +446,7 @@ module Age
     class Identity < Age::Identity
       @type : String
       @public_wire : Bytes
-      @tag : Bytes
+      @tag : Bytes # canonical tag string as bytes, compared byte for byte
       @x25519_private : Bytes
       @x25519_public : Bytes
       @rsa_modulus : Bytes
@@ -459,7 +459,7 @@ module Age
         parsed = SSH.parse_private_key(private_key)
         @type = parsed.type
         @public_wire = parsed.type == RSA_TYPE ? SSH.canonical_rsa_wire(parsed.public_wire) : parsed.public_wire
-        @tag = SHA256.digest(@public_wire)[0, 4]
+        @tag = SSH.tag(@public_wire).to_slice
         @x25519_private = Bytes.empty
         @x25519_public = Bytes.empty
         @rsa_modulus = parsed.modulus
@@ -521,19 +521,17 @@ module Age
           raise Error.new("ssh-ed25519 stanza ephemeral key must be 32 bytes") unless ephemeral_public.size == 32
           next unless tag_matches?(stanza.args[0])
 
-          unless stanza.body.size == FILE_KEY_SIZE + ChaCha20Poly1305::TAG_SIZE
-            raise Error.new("ssh-ed25519 stanza body must be #{FILE_KEY_SIZE + ChaCha20Poly1305::TAG_SIZE} bytes")
-          end
-
           begin
             return unwrap_ed25519_body(ephemeral_public, stanza.body)
           rescue ex : LowOrderError
             # Go returns a hard error for a low-order share once the tag matched.
             raise ex
           rescue Error
-            # The tag matched but the ciphertext did not authenticate. Treat
-            # the stanza as not ours so a later one still gets a chance, the
-            # same way X25519Identity handles a wrong recipient.
+            # The tag matched but the body is the wrong size or did not
+            # authenticate (ChaCha20Poly1305.decrypt raises Age::Error for both,
+            # as Go's AEAD open does). Treat the stanza as not ours so a later one
+            # still gets a chance, the same way X25519Identity handles a wrong
+            # recipient.
             next
           end
         end
@@ -559,7 +557,8 @@ module Age
       # hint and can collide with another of the user's keys, so, as in Go
       # (ErrIncorrectIdentity, pinned by TestSSHRSAFingerprintCollision), an
       # OAEP failure after a matching tag skips the stanza and a later one may
-      # still match. Wrong argument count and a malformed tag stay hard errors.
+      # still match. A wrong argument count stays a hard error; a malformed tag
+      # just does not match.
       private def unwrap_rsa(stanzas : Array(Format::Stanza)) : Bytes?
         stanzas.each do |stanza|
           next unless stanza.type == RSA_TYPE
@@ -576,13 +575,13 @@ module Age
         nil
       end
 
-      # True when a stanza's tag argument is the first four bytes of SHA-256
-      # over the SSH public key wire encoding. The comparison is constant time
-      # on the raw bytes, and a malformed tag is a broken header, not a skip.
+      # True when a stanza's tag argument is the canonical tag string (unpadded
+      # base64 of the first four bytes of SHA-256 over the SSH public key wire
+      # encoding). As in Go, the argument is compared as a string, never
+      # decoded: a non-canonical, non-base64 or wrong-length tag is simply not
+      # ours and the stanza is skipped. The comparison is constant time.
       private def tag_matches?(argument : String) : Bool
-        tag = Format.b64_decode(argument)
-        raise Error.new("SSH stanza tag must be 4 bytes") unless tag.size == 4
-        ConstantTime.eq(tag, @tag)
+        ConstantTime.eq(argument.to_slice, @tag)
       end
 
       # The X25519 scalar for an ed25519 seed is SHA-512(seed)[0, 32], clamped

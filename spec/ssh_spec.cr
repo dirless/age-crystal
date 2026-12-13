@@ -597,25 +597,57 @@ describe Age::SSH do
       assert_raises(Age::Error) { identity.unwrap([stanza]) }
     end
 
-    it "raises for a tag that is not base64 or not four bytes" do
+    it "skips a malformed tag and a wrong-size body, then finds the valid stanza" do
       identity = Age::SSH::Identity.new(ED25519_PRIVATE_KEY)
+      recipient = Age::SSH::Recipient.new(ssh_public_key(ED25519_PRIVATE_KEY))
+      wire = Age::SSH.parse_private_key(ED25519_PRIVATE_KEY).public_wire
       ephemeral = Age::Format.b64_encode(Bytes.new(32, 1_u8))
+      file_key = Random::Secure.random_bytes(Age::FILE_KEY_SIZE)
+      valid = recipient.wrap(file_key)
 
-      short = Age::Format::Stanza.new("ssh-ed25519",
-        [Age::Format.b64_encode(Bytes.new(3, 1_u8)), ephemeral], Bytes.new(32))
-      assert_raises(Age::Error) { identity.unwrap([short]) }
+      bad_tags = [
+        "AAAAAA==",                                 # non-canonical (padded)
+        "!!!!",                                     # not base64
+        Age::Format.b64_encode(Bytes.new(3, 1_u8)), # wrong length
+      ]
+      bad_tags.each do |tag|
+        junk = Age::Format::Stanza.new("ssh-ed25519", [tag, ephemeral], Bytes.new(32))
+        assert_equal file_key, identity.unwrap([junk, valid])
+        assert_nil identity.unwrap([junk])
+      end
 
-      invalid = Age::Format::Stanza.new("ssh-ed25519", ["!!!!", ephemeral], Bytes.new(32))
-      assert_raises(Age::Error) { identity.unwrap([invalid]) }
+      # A padded form of the real tag is not the canonical string either.
+      padded = Age::Format::Stanza.new("ssh-ed25519",
+        [Base64.strict_encode(Base64.decode(Age::SSH.tag(wire))), ephemeral], valid.body)
+      assert_equal file_key, identity.unwrap([padded, valid])
+
+      [0, 10, 15, 16, 40].each do |size|
+        short = Age::Format::Stanza.new("ssh-ed25519",
+          [Age::SSH.tag(wire), ephemeral], Random::Secure.random_bytes(size))
+        assert_equal file_key, identity.unwrap([short, valid])
+        assert_nil identity.unwrap([short])
+      end
     end
 
-    it "raises for a body of the wrong length when the tag matches" do
+    it "decrypts through Age.decrypt past malformed-tag and wrong-size stanzas" do
       identity = Age::SSH::Identity.new(ED25519_PRIVATE_KEY)
+      recipient = Age::SSH::Recipient.new(ssh_public_key(ED25519_PRIVATE_KEY))
       wire = Age::SSH.parse_private_key(ED25519_PRIVATE_KEY).public_wire
       ephemeral = Age::Format.b64_encode(Bytes.new(32, 1_u8))
 
-      stanza = Age::Format::Stanza.new("ssh-ed25519",
-        [Age::SSH.tag(wire), ephemeral], Bytes.new(10))
+      junk = [
+        Age::StanzaRecipient.new("ssh-ed25519", ["!!!!", ephemeral], Bytes.new(32)),
+        Age::StanzaRecipient.new("ssh-ed25519", ["AAAAAA==", ephemeral], Bytes.new(32)),
+        Age::StanzaRecipient.new("ssh-ed25519", [Age::SSH.tag(wire), ephemeral], Random::Secure.random_bytes(10)),
+        Age::StanzaRecipient.new("ssh-ed25519", [Age::SSH.tag(wire), ephemeral], Random::Secure.random_bytes(40)),
+      ] of Age::Recipient
+      ciphertext = Age.encrypt("hello", junk + [recipient] of Age::Recipient)
+      assert_equal "hello", Age.decrypt_string(ciphertext, identity)
+    end
+
+    it "still raises for a malformed ephemeral share even when the tag does not match" do
+      identity = Age::SSH::Identity.new(ED25519_PRIVATE_KEY)
+      stanza = Age::Format::Stanza.new("ssh-ed25519", ["!!!!", "!!!!"], Bytes.new(32))
       assert_raises(Age::Error) { identity.unwrap([stanza]) }
     end
   end
@@ -702,6 +734,21 @@ describe Age::SSH do
         ciphertext = Age.encrypt("collision", garbage)
         error = assert_raises(Age::Error) { Age.decrypt(ciphertext, identity) }
         assert_equal identity.no_match_message, error.message
+      end
+    end
+
+    it "skips ssh-rsa stanzas with a malformed tag and finds the real one" do
+      skip_cli "ssh-keygen not installed" unless Process.find_executable("ssh-keygen")
+
+      with_ssh_keygen("rsa", 2048, "") do |path|
+        recipient = Age::SSH::Recipient.new(File.read("#{path}.pub"))
+        identity = Age::SSH::Identity.new(File.read(path))
+        junk = ["AAAAAA==", "!!!!", Age::Format.b64_encode(Bytes.new(3, 1_u8))].map do |tag|
+          Age::StanzaRecipient.new("ssh-rsa", [tag], Random::Secure.random_bytes(256)).as(Age::Recipient)
+        end
+
+        ciphertext = Age.encrypt("tags", junk + [recipient] of Age::Recipient)
+        assert_equal "tags", Age.decrypt_string(ciphertext, identity)
       end
     end
 
