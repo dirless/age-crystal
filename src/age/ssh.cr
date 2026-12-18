@@ -45,6 +45,12 @@ module Age
     PRIVATE_KEY_END   = "-----END OPENSSH PRIVATE KEY-----"
     PRIVATE_KEY_MAGIC = "openssh-key-v1\0"
 
+    # Error messages can reach a terminal through a CLI, and every fragment
+    # interpolated into them comes from a key file, so fragments are scrubbed
+    # of terminal controls and invalid UTF-8 (the plugin MessageText.sanitize
+    # rule) and capped in length before they enter an Age::Error message.
+    FRAGMENT_LIMIT = 64
+
     # Wraps file_key for an SSH public key, choosing the stanza type from it.
     # Accepts an authorized_keys line ("ssh-ed25519 AAAA... comment") as well
     # as the bare base64 key body.
@@ -61,7 +67,7 @@ module Age
       when RSA_TYPE
         wrap_rsa(wire, file_key)
       else
-        raise Error.new("Unsupported SSH recipient type: #{type}")
+        raise Error.new("Unsupported SSH recipient type: #{error_fragment(type)}")
       end
     end
 
@@ -105,10 +111,10 @@ module Age
 
       type = wire_type(wire)
       unless type == ED25519_TYPE || type == RSA_TYPE
-        raise Error.new("Unsupported SSH recipient type: #{type}")
+        raise Error.new("Unsupported SSH recipient type: #{error_fragment(type)}")
       end
       if (fields[0] == ED25519_TYPE || fields[0] == RSA_TYPE) && fields[0] != type
-        raise Error.new("SSH public key type #{fields[0]} does not match its key body (#{type})")
+        raise Error.new("SSH public key type #{error_fragment(fields[0])} does not match its key body (#{error_fragment(type)})")
       end
 
       validate(wire)
@@ -221,6 +227,15 @@ module Age
     private def self.write_string(io : IO, bytes : Bytes) : Nil
       io.write_bytes(bytes.size.to_u32, IO::ByteFormat::BigEndian)
       io.write(bytes)
+    end
+
+    # Makes a key-supplied fragment safe to interpolate into an error
+    # message: control characters and invalid UTF-8 become U+FFFD, and the
+    # fragment is truncated, so a hostile key cannot smuggle terminal escape
+    # sequences or megabytes of text into a printed error.
+    def self.error_fragment(text : String) : String
+      clean = Plugin::MessageText.sanitize(text)
+      clean.size > FRAGMENT_LIMIT ? "#{clean[0, FRAGMENT_LIMIT]}..." : clean
     end
 
     # Converts an ssh-ed25519 public key wire encoding to the X25519 public key
@@ -356,7 +371,7 @@ module Age
       kdf_options, rest = read_bytes(rest, 0)
       unless cipher == "none" && kdf == "none"
         raise Error.new(
-          "Passphrase-protected SSH keys are not supported (cipher #{cipher}, KDF #{kdf})")
+          "Passphrase-protected SSH keys are not supported (cipher #{error_fragment(cipher)}, KDF #{error_fragment(kdf)})")
       end
       raise Error.new("Invalid SSH private key: KDF options must be empty") unless kdf_options.empty?
 
@@ -381,7 +396,7 @@ module Age
       when RSA_TYPE
         parse_rsa_private(public_wire, rest)
       else
-        raise Error.new("Unsupported SSH private key type: #{key_type}")
+        raise Error.new("Unsupported SSH private key type: #{error_fragment(key_type)}")
       end
     end
 
@@ -519,7 +534,7 @@ module Age
             @rsa_crt = RSA::CrtParameters.new(parsed.prime_p, parsed.prime_q, parsed.iqmp)
           end
         else
-          raise Error.new("Unsupported SSH private key type: #{@type}")
+          raise Error.new("Unsupported SSH private key type: #{SSH.error_fragment(@type)}")
         end
       end
 

@@ -862,6 +862,41 @@ describe Age::SSH do
       end
       assert_match(/exponent/, error.message.to_s)
     end
+
+    it "scrubs terminal escapes out of an unsupported recipient type" do
+      wire = ssh_wire("ssh-dss\x1b[31m", Bytes.new(32))
+      error = assert_raises(Age::Error) { Age::SSH.parse_public_key(Age::Format.b64_encode(wire)) }
+      refute_match(/[\x00-\x1f\x7f]/, error.message.to_s)
+      assert error.message.to_s.includes?("ssh-dss")
+    end
+
+    it "scrubs invalid UTF-8 out of an unsupported recipient type" do
+      wire = ssh_wire("ssh-\xff-dss", Bytes.new(32))
+      error = assert_raises(Age::Error) { Age::SSH.parse_public_key(Age::Format.b64_encode(wire)) }
+      assert error.message.to_s.valid_encoding?
+      assert error.message.to_s.includes?('\uFFFD')
+    end
+
+    it "caps the length of an interpolated key type" do
+      wire = ssh_wire("x" * 500, Bytes.new(32))
+      error = assert_raises(Age::Error) { Age::SSH.parse_public_key(Age::Format.b64_encode(wire)) }
+      assert error.message.to_s.ends_with?("...")
+      assert error.message.to_s.size < 100
+    end
+
+    it "scrubs terminal escapes out of the cipher and KDF names" do
+      io = IO::Memory.new
+      io.write(SSH_CONTAINER_MAGIC.to_slice)
+      put_ssh_string(io, "aes256-\x1b[31mctr".to_slice)
+      put_ssh_string(io, "bc\x00rypt".to_slice)
+      put_ssh_string(io, Bytes.empty)
+      io.write_bytes(1_u32, IO::ByteFormat::BigEndian)
+      put_ssh_string(io, Bytes.empty)
+      put_ssh_string(io, Bytes.empty)
+      error = assert_raises(Age::Error) { Age::SSH.parse_private_key(armor_container(io.to_slice)) }
+      refute_match(/[\x00-\x1f\x7f]/, error.message.to_s)
+      assert error.message.to_s.includes?("aes256-")
+    end
   end
 
   describe ".wrap_ed25519" do

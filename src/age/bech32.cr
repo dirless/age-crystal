@@ -24,6 +24,9 @@ module Age
 
     # Encodes data under hrp.
     #
+    # The HRP must not be empty: `decode` refuses a string with no HRP
+    # ("HRP too short"), so an encode that produced one would not round trip.
+    #
     # BIP-173 defines the checksum over the lower-case HRP, so a caller that
     # passes `AGE-PLUGIN-X-` must still get a string the reference decoders
     # accept. The checksum is therefore always computed over the lower-case
@@ -32,7 +35,8 @@ module Age
     # that wants the age CLI's `AGE-SECRET-KEY-1...` shape can pass the HRP in
     # either case.
     def self.encode(hrp : String, data : Bytes) : String
-      flags = hrp.empty? ? 0 : case_flags(hrp)
+      raise Age::Error.new("Invalid bech32 HRP: empty") if hrp.empty?
+      flags = case_flags(hrp)
       raise Age::Error.new("Invalid bech32 HRP: mixed case") if flags == CASE_MIXED
 
       lower_hrp = flags == CASE_UPPER ? hrp.downcase : hrp

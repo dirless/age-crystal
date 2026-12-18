@@ -643,9 +643,11 @@ module Age
       end
     end
 
-    # Text helpers shared by both state machines. Private to this namespace, so
-    # they do not widen the shard's public surface.
-    private module MessageText
+    # Text helpers shared by both state machines and by the SSH key parsers,
+    # which face the same attacker-supplied-string problem. Public within
+    # `Age::Plugin` so the SSH error paths can reuse `sanitize`; nothing in
+    # the plugin protocol exposes it.
+    module MessageText
       # An `error` stanza body, made safe to interpolate even when the plugin
       # sent something that is not valid UTF-8.
       def self.body(message : Message) : String

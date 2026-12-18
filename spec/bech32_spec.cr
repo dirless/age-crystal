@@ -131,5 +131,10 @@ describe Age::Bech32 do
     it "rejects a mixed-case HRP" do
       assert_raises(Age::Error) { Age::Bech32.encode("Age", Bytes.new(32)) }
     end
+
+    it "rejects an empty HRP when encoding" do
+      assert_raises(Age::Error) { Age::Bech32.encode("", Bytes.new(32)) }
+      assert_raises(Age::Error) { Age::Bech32.encode("", Bytes.empty) }
+    end
   end
 end
