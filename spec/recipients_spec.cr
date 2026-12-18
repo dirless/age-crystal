@@ -396,6 +396,20 @@ describe Age::StanzaRecipient do
       assert_raises(ArgumentError) { recipient.wrap(Bytes.new(4)) }
     end
   end
+
+  describe "#postquantum?" do
+    it "defaults to false and honours the constructor flag" do
+      plain = Age::StanzaRecipient.new("plugin-pq", ["deadbeef"], Bytes.new(32))
+      flagged = Age::StanzaRecipient.new("plugin-pq", ["deadbeef"], Bytes.new(32), postquantum: true)
+
+      refute plain.postquantum?
+      assert flagged.postquantum?
+    end
+
+    it "reflects only the flag, not the stanza type" do
+      refute Age::StanzaRecipient.new("mlkem768x25519", [] of String, Bytes.new(32)).postquantum?
+    end
+  end
 end
 
 describe "multi-stanza recipients" do

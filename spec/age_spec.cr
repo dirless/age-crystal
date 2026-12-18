@@ -308,6 +308,50 @@ describe Age do
       stanzas, _, _ = Age::Format.read_header(IO::Memory.new(sealed))
       assert_equal ["scrypt"], stanzas.map(&.type)
     end
+
+    it "rejects a passthrough post-quantum stanza next to an X25519 recipient" do
+      %w[mlkem768x25519 mlkem768p256tagv2 mlkem768p256tag].each do |type|
+        pq = Age::StanzaRecipient.new(type, ["AAAA"], Bytes.new(32))
+        classical = Age::X25519Recipient.new(Age.keygen.public_key)
+
+        assert_raises_message(Age::Error, "stanza cannot be mixed") do
+          Age.encrypt("payload", [pq, classical] of Age::Recipient)
+        end
+        assert_raises_message(Age::Error, "stanza cannot be mixed") do
+          Age.encrypt("payload", [classical, pq] of Age::Recipient)
+        end
+      end
+    end
+
+    it "rejects a flagged unknown stanza next to an X25519 recipient" do
+      pq = Age::StanzaRecipient.new("plugin-pq", ["AAAA"], Bytes.new(32), postquantum: true)
+      classical = Age::X25519Recipient.new(Age.keygen.public_key)
+
+      assert_raises_message(Age::Error, "recipient cannot be mixed") do
+        Age.encrypt("payload", [pq, classical] of Age::Recipient)
+      end
+      assert_raises_message(Age::Error, "recipient cannot be mixed") do
+        Age.encrypt("payload", [classical, pq] of Age::Recipient)
+      end
+    end
+
+    it "treats an unflagged unknown stanza type as classical" do
+      mystery = Age::StanzaRecipient.new("plugin-classical", ["AAAA"], Bytes.new(32))
+      classical = Age::X25519Recipient.new(Age.keygen.public_key)
+
+      sealed = Age.encrypt("payload", [mystery, classical] of Age::Recipient)
+      stanzas, _, _ = Age::Format.read_header(IO::Memory.new(sealed))
+      assert_equal ["plugin-classical", "X25519"], stanzas.map(&.type)
+    end
+
+    it "allows several post-quantum stanzas in one header" do
+      pq_one = Age::StanzaRecipient.new("mlkem768x25519", ["AAAA"], Bytes.new(32))
+      pq_two = Age::StanzaRecipient.new("mlkem768p256tagv2", ["AAAA"], Bytes.new(32))
+
+      sealed = Age.encrypt("payload", [pq_one, pq_two] of Age::Recipient)
+      stanzas, _, _ = Age::Format.read_header(IO::Memory.new(sealed))
+      assert_equal ["mlkem768x25519", "mlkem768p256tagv2"], stanzas.map(&.type)
+    end
   end
 
   describe "key validation" do

@@ -35,6 +35,19 @@ module Age
   HEADER_MAC_INFO = "header"
   FILE_KEY_SIZE   = 16
 
+  # Stanza types the post-quantum mixing check knows by name. A plugin can
+  # invent its own stanza types, which no name list can keep up with, so an
+  # unknown type counts as classical unless the recipient that produced it is
+  # flagged `postquantum:`. Guessing the other way would refuse legitimate
+  # classical plugin headers; see `postquantum_stanza?`.
+  POSTQUANTUM_STANZA_TYPES = {
+    MLKEM768X25519_STANZA_TYPE, MLKEM768P256TAGV2_STANZA_TYPE, MLKEM768P256TAG_STANZA_TYPE,
+  }
+  CLASSICAL_STANZA_TYPES = {
+    X25519_STANZA_TYPE, SCRYPT_STANZA_TYPE, SSH::ED25519_TYPE, SSH::RSA_TYPE,
+    P256TAG_STANZA_TYPE, P256TAGV2_STANZA_TYPE,
+  }
+
   def self.keygen : Keypair
     priv, pub = X25519.generate_keypair
     Keypair.new(
@@ -252,18 +265,49 @@ module Age
 
     file_key = Random::Secure.random_bytes(FILE_KEY_SIZE)
     begin
-      # flat_map, not map: an age plugin may return several stanzas for one file
-      # key, and every stanza it returns has to reach the header.
-      stanzas = list.flat_map(&.wrap_all(file_key))
+      # A plain flat_map cannot carry which recipient produced which stanza,
+      # and that is what classifies a plugin-specific stanza type (see
+      # `postquantum_stanza?`). A plugin may still return several stanzas for
+      # one file key, and every one of them has to reach the header.
+      stanzas = [] of Format::Stanza
+      postquantum_count = 0
+      list.each do |recipient|
+        produced = recipient.wrap_all(file_key)
+        produced.each do |stanza|
+          postquantum_count += 1 if postquantum_stanza?(stanza, recipient.postquantum?)
+        end
+        stanzas.concat(produced)
+      end
       # Passthrough and plugin recipients do not report scrypt?, so check what
       # they actually produced: an scrypt stanza must be alone in the header.
       if stanzas.size > 1 && stanzas.any? { |stanza| stanza.type == "scrypt" }
         raise Error.new("An scrypt stanza must be the only stanza in a header")
       end
+      # The same applies to postquantum?: a raw or plugin stanza can carry a
+      # post-quantum type next to a classical one, and the file would only be
+      # as strong as the classical stanza.
+      if postquantum_count > 0 && postquantum_count < stanzas.size
+        raise Error.new("A post-quantum stanza cannot be mixed with a classical stanza")
+      end
       output.write(Format.write_header(stanzas, file_key).to_slice)
       Stream.encrypt(file_key, input, output)
     ensure
       Secure.zeroize(file_key)
+    end
+  end
+
+  # Whether a produced stanza counts as post-quantum for the mixing check.
+  # Known type names decide it. A plugin-specific type cannot be classified
+  # by name, so it counts as post-quantum only when the recipient that
+  # produced it is flagged (`postquantum:` on `Plugin::Recipient` or
+  # `StanzaRecipient`); an unflagged unknown type is classical.
+  private def self.postquantum_stanza?(stanza : Format::Stanza, flagged : Bool) : Bool
+    if POSTQUANTUM_STANZA_TYPES.includes?(stanza.type)
+      true
+    elsif CLASSICAL_STANZA_TYPES.includes?(stanza.type)
+      false
+    else
+      flagged
     end
   end
 

@@ -474,16 +474,27 @@ module Age
     # in that case instead of dropping the rest; use `#wrap_all` to receive
     # every stanza and write them all into the header. Dropping stanzas would
     # produce a header the plugin's identity cannot necessarily decrypt.
+    #
+    # *postquantum* marks every stanza this recipient produces as post-quantum
+    # for the mixing check. Plugin stanza types cannot be classified by name,
+    # and an unknown type counts as classical unless this flag is set, so a
+    # plugin that wraps for a post-quantum recipient has to say so here.
+    # `Age.encrypt` then refuses to mix it with a classical recipient, because
+    # that would downgrade the file to the classical stanza.
     class Recipient < Age::Recipient
       getter argv : Array(String)
       getter recipient : String
 
-      def initialize(@argv : Array(String), @recipient : String)
+      def initialize(@argv : Array(String), @recipient : String, @postquantum : Bool = false)
         raise ArgumentError.new("plugin command must not be empty") if @argv.empty?
       end
 
-      def initialize(command : String, @recipient : String)
-        initialize([command], @recipient)
+      def initialize(command : String, @recipient : String, @postquantum : Bool = false)
+        initialize([command], @recipient, @postquantum)
+      end
+
+      def postquantum? : Bool
+        @postquantum
       end
 
       # Every stanza the plugin wrapped the file key into, in plugin order.

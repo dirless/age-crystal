@@ -151,7 +151,19 @@ module Age
     getter args : Array(String)
     getter body : Bytes
 
-    def initialize(@type : String, @args : Array(String), @body : Bytes)
+    # *postquantum* says this stanza keeps its secret from a quantum attacker.
+    # The types this shard knows (`mlkem768x25519`, `mlkem768p256tagv2`,
+    # `mlkem768p256tag`) are classified by name regardless of the flag. A
+    # plugin-specific type cannot be classified by name, and an unflagged
+    # unknown type counts as classical, so a caller handing in a post-quantum
+    # stanza under a name this shard cannot classify must opt in here.
+    # `Age.encrypt` refuses a post-quantum stanza next to a classical one,
+    # because that would downgrade the file to the classical stanza.
+    def initialize(@type : String, @args : Array(String), @body : Bytes, @postquantum : Bool = false)
+    end
+
+    def postquantum? : Bool
+      @postquantum
     end
 
     def wrap(file_key : Bytes) : Format::Stanza

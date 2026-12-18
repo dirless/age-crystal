@@ -318,6 +318,38 @@ describe Age::Plugin do
       end
     end
 
+    it "refuses to mix a plugin post-quantum stanza with an X25519 recipient" do
+      skip_cli "sh not installed" unless SH
+      with_stub_dir do |dir|
+        script, _ = write_stub(dir, "plugin", reply(stanza("mlkem768x25519", ["abc"], Bytes.new(32, 3_u8))))
+        pq = Age::Plugin::Recipient.new(script, "age1plugin1test")
+        classical = Age::X25519Recipient.new(Age.keygen.public_key)
+
+        assert_raises_message(Age::Error, "stanza cannot be mixed") do
+          Age.encrypt("payload", [pq, classical] of Age::Recipient)
+        end
+        assert_raises_message(Age::Error, "stanza cannot be mixed") do
+          Age.encrypt("payload", [classical, pq] of Age::Recipient)
+        end
+      end
+    end
+
+    it "refuses to mix a plugin flagged post-quantum with a classical recipient" do
+      skip_cli "sh not installed" unless SH
+      with_stub_dir do |dir|
+        script, _ = write_stub(dir, "plugin", reply(stanza("plugin-pq", ["abc"], Bytes.new(32, 3_u8))))
+        pq = Age::Plugin::Recipient.new(script, "age1plugin1test", postquantum: true)
+        classical = Age::X25519Recipient.new(Age.keygen.public_key)
+
+        assert_raises_message(Age::Error, "recipient cannot be mixed") do
+          Age.encrypt("payload", [pq, classical] of Age::Recipient)
+        end
+        assert_raises_message(Age::Error, "recipient cannot be mixed") do
+          Age.encrypt("payload", [classical, pq] of Age::Recipient)
+        end
+      end
+    end
+
     it "raises when the plugin returns no stanza" do
       skip_cli "sh not installed" unless SH
       with_stub_dir do |dir|
