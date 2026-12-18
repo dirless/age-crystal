@@ -412,10 +412,18 @@ module Age
           (byte >= 0x30_u8 && byte <= 0x39_u8) || byte == 0x2b_u8 || byte == 0x2f_u8
       end
 
-      # Crystal's decoder already accepts unpadded and newline separated input,
-      # so only the error needs translating into the armor specific message.
+      # Strict RFC 7468 base64 for one body line: a multiple of 4 columns with
+      # padding only at the end, and canonical. Decoding and re-encoding with
+      # padding must give back the exact line, the same round trip
+      # Format.b64_decode enforces for the unpadded header encoding, so
+      # missing padding and non-zero unused trailing bits are rejected the way
+      # the age CLI rejects them.
       private def decode(line : String) : Bytes
-        Base64.decode(line)
+        decoded = Base64.decode(line)
+        unless Base64.strict_encode(decoded) == line
+          raise Age::Error.new("Invalid age armor: invalid base64 in body")
+        end
+        decoded
       rescue Base64::Error
         raise Age::Error.new("Invalid age armor: invalid base64 in body")
       end

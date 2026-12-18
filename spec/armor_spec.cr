@@ -50,6 +50,36 @@ private def armor_run_age_cli(args : Array(String), input : Bytes) : {Bool, Byte
   {status.success?, captured.to_slice.dup}
 end
 
+# An armored block with exactly one body line.
+private def armor_with_body(body : String) : String
+  "#{Age::Armor::BEGIN_MARKER}\n#{body}\n#{Age::Armor::END_MARKER}\n"
+end
+
+# Flips one unused trailing bit of the last non-pad character of a canonical
+# base64 line. The decoded bytes stay the same under a lenient decoder, but
+# the encoding stops being canonical, so a strict decoder must reject it.
+private def armor_flip_trailing_bits(line : String) : String
+  alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  chars = line.chars
+  index = chars.size - 1
+  while chars[index] == '='
+    index -= 1
+  end
+  position = alphabet.index(chars[index]) || raise "unexpected base64 character"
+  chars[index] = alphabet[position + 1]
+  chars.join
+end
+
+# An age file whose armored body leaves `remainder` bytes in the last line,
+# so the one- and two-byte final base64 quanta get exercised.
+private def armor_file_with_remainder(public_key : Age::PublicKey, remainder : Int32) : Bytes
+  (0..96).each do |length|
+    file = Age.encrypt("x" * length, public_key)
+    return file if file.size % Age::Armor::CHUNK_SIZE == remainder
+  end
+  raise "no small plaintext leaves armored remainder #{remainder}"
+end
+
 describe Age::Armor do
   describe ".encode" do
     it "estimates the armored size in Int64 without overflowing near 2 GiB" do
@@ -225,13 +255,32 @@ describe Age::Armor do
       assert_equal "padded", String.new(armor_decode(mangled))
     end
 
-    it "accepts unpadded base64" do
-      data = "1234567".to_slice
-      armored = String.new(Age::Armor.encode(data))
-      body = armored.lines(chomp: true)[1].rstrip('=')
-      unpadded = [Age::Armor::BEGIN_MARKER, body, Age::Armor::END_MARKER].join('\n') + '\n'
-      assert_equal data.hexstring, armor_decode(unpadded).hexstring
-      assert_equal "1234567", String.new(armor_decode(unpadded))
+    it "rejects a one-byte final line with flipped unused bits" do
+      # "YQ==" is base64 for one byte. Flipping an unused trailing bit of the
+      # last non-pad character keeps the decoded byte but breaks canonicity,
+      # which the age CLI rejects as malleable and so must we.
+      assert_equal "a", String.new(armor_decode(armor_with_body("YQ==")))
+      assert_raises(Age::Error) { armor_decode(armor_with_body("YR==")) }
+    end
+
+    it "rejects a two-byte final line with flipped unused bits" do
+      # "YWI=" is base64 for two bytes; "YWJ=" decodes to the same bytes under
+      # a lenient decoder but is not the canonical encoding.
+      assert_equal "ab", String.new(armor_decode(armor_with_body("YWI=")))
+      assert_raises(Age::Error) { armor_decode(armor_with_body("YWJ=")) }
+    end
+
+    it "rejects a final line missing its padding" do
+      assert_raises(Age::Error) { armor_decode(armor_with_body("YQ")) }
+      assert_raises(Age::Error) { armor_decode(armor_with_body("YWI")) }
+    end
+
+    it "rejects a padding character in the middle of a body line" do
+      assert_raises(Age::Error) { armor_decode(armor_with_body("AA=A")) }
+    end
+
+    it "rejects a padding character inside a full-width body line" do
+      assert_raises(Age::Error) { armor_decode(armor_with_body("A=AA" + "A" * 60)) }
     end
 
     it "works through IO#gets and IO#read_fully" do
@@ -367,6 +416,36 @@ describe Age::Armor do
         ok, recovered = armor_run_age_cli(["-d", "-i", file.path], armored)
         assert ok, "age failed to decrypt our armored output"
         assert_equal plaintext.hexstring, recovered.hexstring
+      end
+    end
+
+    it "rejects the same non-canonical last lines as the age CLI" do
+      skip_cli "age CLI not installed" unless ARMOR_AGE_CLI
+      keypair = Age.keygen
+
+      File.tempfile("age-identity") do |identity|
+        identity.print(keypair.secret_key.value)
+        identity.flush
+
+        {1, 2}.each do |remainder|
+          file = armor_file_with_remainder(keypair.public_key, remainder)
+          lines = String.new(Age::Armor.encode(file)).lines(chomp: true)
+          last_line = lines[-2]
+          assert last_line.ends_with?('='), "remainder #{remainder} should leave a padded last line"
+
+          {
+            "flipped unused bits" => armor_flip_trailing_bits(last_line),
+            "missing padding"     => last_line.rstrip('='),
+            "mid-line padding"    => last_line.insert(1, '='),
+          }.each do |label, mutated|
+            lines[-2] = mutated
+            mangled = lines.join('\n') + '\n'
+
+            assert_raises(Age::Error) { Age.decrypt(mangled.to_slice, keypair) }
+            ok, _ = armor_run_age_cli(["-d", "-i", identity.path], mangled.to_slice)
+            refute ok, "age CLI accepted #{label} for remainder #{remainder}"
+          end
+        end
       end
     end
 
