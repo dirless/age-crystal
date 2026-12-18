@@ -63,6 +63,13 @@ module Age
     # attacker-controlled length.
     MAX_MESSAGE = 1 << 20
 
+    # Cap on the total type, argument and body bytes of the recipient stanzas
+    # one plugin reply can carry. They all have to fit one age header
+    # (`Format::MAX_HEADER_SIZE`) anyway, so anything past that is unwritable;
+    # capping while receiving bounds the client's memory when a hostile plugin
+    # dribbles out stanzas one valid message at a time.
+    MAX_STANZA_BYTES = Format::MAX_HEADER_SIZE
+
     # Base64 columns and bytes per body line of the age stanza format.
     COLUMNS_PER_LINE = 64
     BYTES_PER_LINE   = COLUMNS_PER_LINE // 4 * 3
@@ -507,6 +514,7 @@ module Age
         # here instead of after the caller's last use.
         wire_key = file_key.dup
         stanzas = [] of Format::Stanza
+        received_bytes = 0
         begin
           session = Session.new(@argv[0], @argv[1..], "recipient-v1")
           begin
@@ -520,7 +528,17 @@ module Age
               message = connection.read
               case message.type
               when "recipient-stanza"
-                stanzas << recipient_stanza(message)
+                stanza = recipient_stanza(message)
+                # The header writer refuses more stanzas than the format holds,
+                # so stop before a hostile plugin grows the parent unbounded.
+                if stanzas.size >= Format::MAX_STANZAS
+                  raise Error.new("plugin returned more than #{Format::MAX_STANZAS} recipient stanzas")
+                end
+                received_bytes += stanza.type.bytesize + stanza.body.size + stanza.args.sum(&.bytesize)
+                if received_bytes > MAX_STANZA_BYTES
+                  raise Error.new("plugin recipient stanzas exceed #{MAX_STANZA_BYTES} bytes in total")
+                end
+                stanzas << stanza
                 connection.write("ok")
               when "error"
                 connection.write("ok")
@@ -563,6 +581,9 @@ module Age
 
       private def recipient_stanza(message : Message) : Format::Stanza
         raise Error.new("malformed recipient-stanza: expected an index and a type") if message.args.size < 2
+        # The type plus the arguments must fit one header line, which the
+        # writer caps at MAX_STANZA_ARGS arguments.
+        raise Error.new("malformed recipient-stanza: too many arguments") if message.args.size > Format::MAX_STANZA_ARGS + 2
         index = message.args[0].to_i?
         raise Error.new("malformed recipient-stanza: invalid index") unless index
         unless index == 0

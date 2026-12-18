@@ -81,7 +81,11 @@ private class TrickleMessageIO < IO
 end
 
 private def reply(*messages : Age::Plugin::Message) : Bytes
-  all = messages.to_a
+  reply(messages.to_a)
+end
+
+private def reply(messages : Array(Age::Plugin::Message)) : Bytes
+  all = messages.dup
   all << Age::Plugin::Message.new("done") unless all.last?.try(&.type) == "done"
   io = IO::Memory.new
   all.each do |message|
@@ -347,6 +351,52 @@ describe Age::Plugin do
         assert_raises_message(Age::Error, "recipient cannot be mixed") do
           Age.encrypt("payload", [classical, pq] of Age::Recipient)
         end
+      end
+    end
+
+    it "accepts 128 stanza arguments and rejects 129" do
+      skip_cli "sh not installed" unless SH
+      with_stub_dir do |dir|
+        at_cap = Array.new(Age::Format::MAX_STANZA_ARGS, "a")
+        script, _ = write_stub(dir, "plugin", reply(stanza("x", at_cap, Bytes.new(32))))
+        recipient = Age::Plugin::Recipient.new(script, "age1plugin1test")
+        stanzas = recipient.wrap_all(FILE_KEY)
+        assert_equal Age::Format::MAX_STANZA_ARGS, stanzas.first.args.size
+
+        over = Array.new(Age::Format::MAX_STANZA_ARGS + 1, "a")
+        script, _ = write_stub(dir, "plugin2", reply(stanza("x", over, Bytes.new(32))))
+        recipient = Age::Plugin::Recipient.new(script, "age1plugin1test")
+        ex = assert_raises(Age::Error) { recipient.wrap_all(FILE_KEY) }
+        assert ex.message.to_s.includes?("too many arguments"), ex.message.to_s
+      end
+    end
+
+    it "accepts 1024 plugin stanzas and stops at 1025" do
+      skip_cli "sh not installed" unless SH
+      with_stub_dir do |dir|
+        at_cap = Array.new(Age::Format::MAX_STANZAS) { stanza("x", [] of String, Bytes.empty) }
+        script, _ = write_stub(dir, "plugin", reply(at_cap))
+        recipient = Age::Plugin::Recipient.new(script, "age1plugin1test")
+        assert_equal Age::Format::MAX_STANZAS, recipient.wrap_all(FILE_KEY).size
+
+        over = Array.new(Age::Format::MAX_STANZAS + 1) { stanza("x", [] of String, Bytes.empty) }
+        script, _ = write_stub(dir, "plugin2", reply(over))
+        recipient = Age::Plugin::Recipient.new(script, "age1plugin1test")
+        ex = assert_raises(Age::Error) { recipient.wrap_all(FILE_KEY) }
+        assert ex.message.to_s.includes?("more than"), ex.message.to_s
+      end
+    end
+
+    it "stops a plugin whose stanzas exceed the total size cap" do
+      skip_cli "sh not installed" unless SH
+      with_stub_dir do |dir|
+        big = Bytes.new(600 * 1024, 1_u8)
+        messages = [stanza("x", [] of String, big), stanza("x", [] of String, big)]
+        script, _ = write_stub(dir, "plugin", reply(messages))
+        recipient = Age::Plugin::Recipient.new(script, "age1plugin1test")
+
+        ex = assert_raises(Age::Error) { recipient.wrap_all(FILE_KEY) }
+        assert ex.message.to_s.includes?("exceed"), ex.message.to_s
       end
     end
 

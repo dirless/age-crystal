@@ -354,6 +354,49 @@ describe Age do
     end
   end
 
+  describe "header validation" do
+    it "writes 1024 stanzas and refuses the 1025th" do
+      stanza = Age::StanzaRecipient.new("x", [] of String, Bytes.new(32))
+      at_cap = Array.new(Age::Format::MAX_STANZAS) { stanza.as(Age::Recipient) }
+      over = Array.new(Age::Format::MAX_STANZAS + 1) { stanza.as(Age::Recipient) }
+
+      sealed = Age.encrypt("payload", at_cap)
+      stanzas, _, _ = Age::Format.read_header(IO::Memory.new(sealed))
+      assert_equal Age::Format::MAX_STANZAS, stanzas.size
+
+      assert_raises_message(Age::Error, "stanzas") { Age.encrypt("payload", over) }
+    end
+
+    it "writes a stanza with 128 arguments and refuses 129" do
+      body = Bytes.new(32)
+      at_cap = Age::StanzaRecipient.new("x", Array.new(Age::Format::MAX_STANZA_ARGS, "a"), body)
+      over = Age::StanzaRecipient.new("x", Array.new(Age::Format::MAX_STANZA_ARGS + 1, "a"), body)
+
+      sealed = Age.encrypt("payload", at_cap)
+      stanzas, _, _ = Age::Format.read_header(IO::Memory.new(sealed))
+      assert_equal Age::Format::MAX_STANZA_ARGS, stanzas.first.args.size
+
+      assert_raises_message(Age::Error, "arguments") { Age.encrypt("payload", over) }
+    end
+
+    it "writes a header exactly at the size cap and refuses past it" do
+      body = Bytes.new(48 * 16_130)
+      probe = Age::Format::Stanza.new("x", [] of String, body)
+      slack = Age::Format::MAX_HEADER_SIZE - Age::Format.write_header([probe], Bytes.new(Age::FILE_KEY_SIZE)).bytesize
+      # One argument adds its characters plus a separating space to the stanza
+      # line, so slack - 1 characters lands the header exactly on the cap and
+      # one character more pushes it past.
+      at_cap = Age::StanzaRecipient.new("x", ["a" * (slack - 1)], body)
+      over = Age::StanzaRecipient.new("x", ["a" * slack], body)
+
+      sealed = Age.encrypt("payload", at_cap)
+      stanzas, _, _ = Age::Format.read_header(IO::Memory.new(sealed))
+      assert_equal 1, stanzas.size
+
+      assert_raises_message(Age::Error, "header") { Age.encrypt("payload", over) }
+    end
+  end
+
   describe "key validation" do
     it "rejects a bad public key" do
       assert_raises(Age::Error) do

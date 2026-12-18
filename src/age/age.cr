@@ -278,22 +278,49 @@ module Age
         end
         stanzas.concat(produced)
       end
-      # Passthrough and plugin recipients do not report scrypt?, so check what
-      # they actually produced: an scrypt stanza must be alone in the header.
-      if stanzas.size > 1 && stanzas.any? { |stanza| stanza.type == "scrypt" }
-        raise Error.new("An scrypt stanza must be the only stanza in a header")
-      end
-      # The same applies to postquantum?: a raw or plugin stanza can carry a
-      # post-quantum type next to a classical one, and the file would only be
-      # as strong as the classical stanza.
-      if postquantum_count > 0 && postquantum_count < stanzas.size
-        raise Error.new("A post-quantum stanza cannot be mixed with a classical stanza")
-      end
-      output.write(Format.write_header(stanzas, file_key).to_slice)
+      validate_stanzas(stanzas, postquantum_count)
+      output.write(checked_header(stanzas, file_key).to_slice)
       Stream.encrypt(file_key, input, output)
     ensure
       Secure.zeroize(file_key)
     end
+  end
+
+  # Refuses a stanza list the header format cannot hold, before anything is
+  # written. The mixing checks run on the produced stanzas because passthrough
+  # and plugin recipients do not report `scrypt?` or `postquantum?` for what
+  # they actually wrapped, and per-recipient checks cannot cover a
+  # multi-stanza plugin.
+  private def self.validate_stanzas(stanzas : Array(Format::Stanza), postquantum_count : Int32) : Nil
+    # An scrypt stanza must be alone in the header, as the age spec requires.
+    if stanzas.size > 1 && stanzas.any? { |stanza| stanza.type == "scrypt" }
+      raise Error.new("An scrypt stanza must be the only stanza in a header")
+    end
+    # A post-quantum stanza next to a classical one downgrades the file to the
+    # classical stanza.
+    if postquantum_count > 0 && postquantum_count < stanzas.size
+      raise Error.new("A post-quantum stanza cannot be mixed with a classical stanza")
+    end
+    # The parser (and Go's) refuses files past these caps, so the writer must
+    # not produce them.
+    if stanzas.size > Format::MAX_STANZAS
+      raise Error.new("A header cannot hold more than #{Format::MAX_STANZAS} recipient stanzas")
+    end
+    stanzas.each do |stanza|
+      if stanza.args.size > Format::MAX_STANZA_ARGS
+        raise Error.new("A stanza cannot have more than #{Format::MAX_STANZA_ARGS} arguments")
+      end
+    end
+  end
+
+  # Serialises the header and refuses to hand one to the output that
+  # `read_header` would stop reading halfway through.
+  private def self.checked_header(stanzas : Array(Format::Stanza), file_key : Bytes) : String
+    header = Format.write_header(stanzas, file_key)
+    if header.bytesize > Format::MAX_HEADER_SIZE
+      raise Error.new("A header cannot exceed #{Format::MAX_HEADER_SIZE} bytes")
+    end
+    header
   end
 
   # Whether a produced stanza counts as post-quantum for the mixing check.
