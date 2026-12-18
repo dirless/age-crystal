@@ -245,15 +245,23 @@ module Age
     # Compute the SHA-256 digest of *data*. Returns 32 bytes.
     def self.digest(data : Bytes) : Bytes
       context = Context.new
-      context.update(data)
-      context.final
+      begin
+        context.update(data)
+        context.final
+      ensure
+        context.wipe
+      end
     end
 
     # Compute the SHA-256 digest of *data* into *dst*.
     def self.digest(data : Bytes, dst : Bytes) : Nil
       context = Context.new
-      context.update(data)
-      context.final(dst)
+      begin
+        context.update(data)
+        context.final(dst)
+      ensure
+        context.wipe
+      end
     end
   end
 end

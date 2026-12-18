@@ -136,5 +136,16 @@ describe Age::Bech32 do
       assert_raises(Age::Error) { Age::Bech32.encode("", Bytes.new(32)) }
       assert_raises(Age::Error) { Age::Bech32.encode("", Bytes.empty) }
     end
+
+    it "keeps the caller's data intact through the wiped intermediates" do
+      data = Random::Secure.random_bytes(32)
+      original = data.dup
+
+      hrp, decoded = Age::Bech32.decode(Age::Bech32.encode("age", data))
+
+      assert_equal original.hexstring, data.hexstring
+      assert_equal "age", hrp
+      assert_equal original.hexstring, decoded.hexstring
+    end
   end
 end

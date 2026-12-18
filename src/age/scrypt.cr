@@ -127,8 +127,12 @@ module Age
           written += take
         end
       ensure
+        # salt_counter holds a full copy of the salt. The second call's salt is
+        # B, the ROMix output, and with B || INT(1) in hand an attacker tests
+        # passphrase guesses with one HMAC each, skipping ROMix entirely.
         hmac.wipe
         Secure.zeroize(block)
+        Secure.zeroize(salt_counter)
       end
 
       output

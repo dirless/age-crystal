@@ -58,9 +58,15 @@ module Age
       return MLKEM768X25519Identity.new(@value).public_key if post_quantum?
 
       hrp, sec_bytes = Bech32.decode(@value)
-      raise Age::Error.new("Invalid identity key HRP: #{hrp}") unless hrp == "age-secret-key-"
-      raise Age::Error.new("Invalid identity key length") unless sec_bytes.size == 32
-      PublicKey.new(Bech32.encode("age", X25519.public_from_private(sec_bytes)))
+      begin
+        raise Age::Error.new("Invalid identity key HRP: #{hrp}") unless hrp == "age-secret-key-"
+        raise Age::Error.new("Invalid identity key length") unless sec_bytes.size == 32
+        PublicKey.new(Bech32.encode("age", X25519.public_from_private(sec_bytes)))
+      ensure
+        # Bech32.decode hands its bytes over, so the decoded secret must not
+        # outlive this call.
+        Secure.zeroize(sec_bytes)
+      end
     end
   end
 

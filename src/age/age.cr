@@ -50,10 +50,14 @@ module Age
 
   def self.keygen : Keypair
     priv, pub = X25519.generate_keypair
-    Keypair.new(
-      PublicKey.new(Bech32.encode("age", pub)),
-      SecretKey.new(Bech32.encode("age-secret-key-", priv).upcase)
-    )
+    begin
+      Keypair.new(
+        PublicKey.new(Bech32.encode("age", pub)),
+        SecretKey.new(Bech32.encode("age-secret-key-", priv).upcase)
+      )
+    ensure
+      Secure.zeroize(priv)
+    end
   end
 
   # Generates a post-quantum (mlkem768x25519, X-Wing) keypair: an `age1pq1...`

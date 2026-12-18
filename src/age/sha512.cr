@@ -93,6 +93,17 @@ module Age
         @total_bytes = 0_u64
       end
 
+      # Overwrite the chaining value and the buffered block with zeros, for a
+      # context that absorbed secret data (an ssh-ed25519 seed, for example).
+      # The context is not usable afterwards without `#reset`. Idempotent and
+      # allocation free.
+      def wipe : Nil
+        Secure.zeroize(@state.to_slice)
+        Secure.zeroize(@block.to_slice)
+        @block_len = 0
+        @total_bytes = 0_u64
+      end
+
       def update(data : Bytes) : Nil
         @total_bytes &+= data.size.to_u64
         pos = 0
@@ -264,15 +275,23 @@ module Age
     # Compute the SHA-512 digest of *data*. Returns 64 bytes.
     def self.digest(data : Bytes) : Bytes
       context = Context.new
-      context.update(data)
-      context.final
+      begin
+        context.update(data)
+        context.final
+      ensure
+        context.wipe
+      end
     end
 
     # Compute the SHA-512 digest of *data* into *dst*.
     def self.digest(data : Bytes, dst : Bytes) : Nil
       context = Context.new
-      context.update(data)
-      context.final(dst)
+      begin
+        context.update(data)
+        context.final(dst)
+      ensure
+        context.wipe
+      end
     end
   end
 end

@@ -315,14 +315,22 @@ module Age
 
       def self.digest(data : Bytes) : Bytes
         context = Context.new
-        context.update(data)
-        context.final
+        begin
+          context.update(data)
+          context.final
+        ensure
+          context.wipe
+        end
       end
 
       def self.digest(data : Bytes, dst : Bytes) : Nil
         context = Context.new
-        context.update(data)
-        context.final(dst)
+        begin
+          context.update(data)
+          context.final(dst)
+        ensure
+          context.wipe
+        end
       end
     end
 
@@ -352,14 +360,22 @@ module Age
 
       def self.digest(data : Bytes) : Bytes
         context = Context.new
-        context.update(data)
-        context.final
+        begin
+          context.update(data)
+          context.final
+        ensure
+          context.wipe
+        end
       end
 
       def self.digest(data : Bytes, dst : Bytes) : Nil
         context = Context.new
-        context.update(data)
-        context.final(dst)
+        begin
+          context.update(data)
+          context.final(dst)
+        ensure
+          context.wipe
+        end
       end
     end
 
@@ -376,14 +392,22 @@ module Age
 
       def self.digest(data : Bytes, length : Int32) : Bytes
         context = Context.new
-        context.update(data)
-        context.squeeze(length)
+        begin
+          context.update(data)
+          context.squeeze(length)
+        ensure
+          context.wipe
+        end
       end
 
       def self.digest(data : Bytes, dst : Bytes) : Nil
         context = Context.new
-        context.update(data)
-        context.squeeze(dst)
+        begin
+          context.update(data)
+          context.squeeze(dst)
+        ensure
+          context.wipe
+        end
       end
     end
 
@@ -400,14 +424,22 @@ module Age
 
       def self.digest(data : Bytes, length : Int32) : Bytes
         context = Context.new
-        context.update(data)
-        context.squeeze(length)
+        begin
+          context.update(data)
+          context.squeeze(length)
+        ensure
+          context.wipe
+        end
       end
 
       def self.digest(data : Bytes, dst : Bytes) : Nil
         context = Context.new
-        context.update(data)
-        context.squeeze(dst)
+        begin
+          context.update(data)
+          context.squeeze(dst)
+        ensure
+          context.wipe
+        end
       end
     end
   end

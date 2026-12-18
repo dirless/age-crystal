@@ -41,23 +41,29 @@ module Age
 
       lower_hrp = flags == CASE_UPPER ? hrp.downcase : hrp
       five_bit = convertbits(data, 8, 5, pad: true)
-      checksum = create_checksum(lower_hrp, five_bit)
+      begin
+        checksum = create_checksum(lower_hrp, five_bit)
 
-      buf = Bytes.new(hrp.bytesize + 1 + five_bit.size + 6)
-      hrp.to_slice.copy_to(buf)
-      chars = flags == CASE_UPPER ? UPPER_CHARSET.to_slice.to_unsafe : CHARSET.to_slice.to_unsafe
-      index = hrp.bytesize
-      buf[index] = 0x31_u8 # '1'
-      index += 1
-      five_bit.each do |value|
-        buf[index] = chars[value]
+        buf = Bytes.new(hrp.bytesize + 1 + five_bit.size + 6)
+        hrp.to_slice.copy_to(buf)
+        chars = flags == CASE_UPPER ? UPPER_CHARSET.to_slice.to_unsafe : CHARSET.to_slice.to_unsafe
+        index = hrp.bytesize
+        buf[index] = 0x31_u8 # '1'
         index += 1
+        five_bit.each do |value|
+          buf[index] = chars[value]
+          index += 1
+        end
+        checksum.each do |value|
+          buf[index] = chars[value]
+          index += 1
+        end
+        String.new(buf)
+      ensure
+        # five_bit is a second copy of the payload in 5-bit form. The returned
+        # string and the caller's data are never touched.
+        Secure.zeroize(five_bit)
       end
-      checksum.each do |value|
-        buf[index] = chars[value]
-        index += 1
-      end
-      String.new(buf)
     end
 
     # Decodes a bech32 string. `max_length` defaults to the BIP-173 cap of 90
@@ -73,16 +79,22 @@ module Age
 
       hrp = lower[0...pos]
       data = Bytes.new(lower.size - pos - 1)
-      lower.to_slice.each_with_index do |b, i|
-        next if i <= pos
-        idx = b < 128 ? REVERSE[b] : -1_i8
-        raise Age::Error.new("Invalid bech32 character: #{b.unsafe_chr}") if idx < 0
-        data[i - pos - 1] = idx.to_u8!
+      begin
+        lower.to_slice.each_with_index do |b, i|
+          next if i <= pos
+          idx = b < 128 ? REVERSE[b] : -1_i8
+          raise Age::Error.new("Invalid bech32 character: #{b.unsafe_chr}") if idx < 0
+          data[i - pos - 1] = idx.to_u8!
+        end
+
+        raise Age::Error.new("Invalid bech32 checksum") unless polymod(hrp, data) == 1_u32
+
+        {hrp, convertbits(data[0, data.size - 6], 5, 8, pad: false)}
+      ensure
+        # data is the decoded payload in 5-bit form, checksum included. The
+        # bytes returned to the caller come out of convertbits and survive.
+        Secure.zeroize(data)
       end
-
-      raise Age::Error.new("Invalid bech32 checksum") unless polymod(hrp, data) == 1_u32
-
-      {hrp, convertbits(data[0, data.size - 6], 5, 8, pad: false)}
     end
 
     # Validates the character range and case of a bech32 string and returns the

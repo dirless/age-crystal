@@ -79,27 +79,34 @@ module Age
       max_message = k - 2 * HASH_LEN - 2
       raise Error.new("message too long for RSAES-OAEP") if max_message < 0 || message.size > max_message
 
+      len = (k + 3) // 4
+      n = to_limbs(n_bytes, len)
+      # Montgomery arithmetic needs gcd(n, 2^32) = 1 (RFC 8017 section 3.1).
+      # Checked before any encoding, so a raise has nothing to clean up.
+      raise Error.new("RSA modulus must be odd") unless n[0].odd?
+
+      # The seed is wiped after use only when this call generated it; a
+      # caller-supplied seed stays the caller's to wipe.
+      generated_seed = seed.nil?
       seed_bytes = seed || Random::Secure.random_bytes(HASH_LEN)
       raise ArgumentError.new("OAEP seed must be #{HASH_LEN} bytes") unless seed_bytes.size == HASH_LEN
 
       em = oaep_encode(k, message, label, seed_bytes)
-
-      len = (k + 3) // 4
-      n = to_limbs(n_bytes, len)
-      # Montgomery arithmetic needs gcd(n, 2^32) = 1 (RFC 8017 section 3.1).
-      raise Error.new("RSA modulus must be odd") unless n[0].odd?
-
-      # EM is the message with padding, so it is wiped as soon as it is in limb
-      # form and again after the exponentiation.
-      base = to_limbs(em, len)
-      Secure.zeroize(em)
-
-      result = mod_pow(base, e_bytes, n)
-      wipe(base)
-
-      ciphertext = to_bytes(result, k)
-      wipe(result)
-      ciphertext
+      begin
+        base = to_limbs(em, len)
+        begin
+          result = mod_pow(base, e_bytes, n)
+          to_bytes(result, k)
+        ensure
+          wipe(result)
+        end
+      ensure
+        # EM is the message with padding and result is its exponentiation, so
+        # both go with the seed; `wipe` is the limb form of Secure.zeroize.
+        Secure.zeroize(em)
+        wipe(base)
+        Secure.zeroize(seed_bytes) if generated_seed
+      end
     end
 
     # Bit length of a big-endian unsigned integer, 0 for zero.
@@ -250,22 +257,25 @@ module Age
       # DB is zero filled, so PS needs no work: only lHash, the 0x01 separator
       # and the message are written into it.
       db = Bytes.new(k - HASH_LEN - 1)
-      l_hash.copy_to(db)
-      db[db.size - message.size - 1] = 1_u8
-      message.copy_to(db + (db.size - message.size))
-
       db_mask = Bytes.new(db.size)
-      mgf1(seed, db_mask)
-      masked_db = xor(db, db_mask)
       seed_mask = Bytes.new(HASH_LEN)
-      mgf1(masked_db, seed_mask)
-      masked_seed = xor(seed, seed_mask)
+      begin
+        l_hash.copy_to(db)
+        db[db.size - message.size - 1] = 1_u8
+        message.copy_to(db + (db.size - message.size))
 
-      em = Bytes.new(k)
-      masked_seed.copy_to(em + 1)
-      masked_db.copy_to(em + 1 + HASH_LEN)
-      Secure.zeroize(db, db_mask, masked_db, seed_mask, masked_seed)
-      em
+        mgf1(seed, db_mask)
+        masked_db = xor(db, db_mask)
+        mgf1(masked_db, seed_mask)
+        masked_seed = xor(seed, seed_mask)
+
+        em = Bytes.new(k)
+        masked_seed.copy_to(em + 1)
+        masked_db.copy_to(em + 1 + HASH_LEN)
+        em
+      ensure
+        Secure.zeroize(db, db_mask, masked_db, seed_mask, masked_seed)
+      end
     end
 
     # MGF1 with SHA-256 (RFC 8017 appendix B.2.1): the hash of seed ||
@@ -274,29 +284,39 @@ module Age
     # not re-hashed and the digest goes straight into the caller's buffer.
     private def self.mgf1(seed : Bytes, output : Bytes) : Nil
       base = SHA256::Context.new
-      base.update(seed)
       counter = 0_u32
       offset = 0
       counter_bytes = StaticArray(UInt8, 4).new(0_u8)
       full_block = StaticArray(UInt8, 32).new(0_u8)
 
-      while offset < output.size
-        counter_bytes[0] = (counter >> 24).to_u8!
-        counter_bytes[1] = (counter >> 16).to_u8!
-        counter_bytes[2] = (counter >> 8).to_u8!
-        counter_bytes[3] = counter.to_u8!
-        context = base.dup
-        context.update(counter_bytes.to_slice)
-
-        take = Math.min(HASH_LEN, output.size - offset)
-        if take == HASH_LEN
-          context.final(output[offset, HASH_LEN])
-        else
-          context.final(full_block.to_slice)
-          full_block.to_slice[0, take].copy_to(output + offset)
+      begin
+        base.update(seed)
+        while offset < output.size
+          counter_bytes[0] = (counter >> 24).to_u8!
+          counter_bytes[1] = (counter >> 16).to_u8!
+          counter_bytes[2] = (counter >> 8).to_u8!
+          counter_bytes[3] = counter.to_u8!
+          take = Math.min(HASH_LEN, output.size - offset)
+          context = base.dup
+          begin
+            context.update(counter_bytes.to_slice)
+            if take == HASH_LEN
+              context.final(output[offset, HASH_LEN])
+            else
+              context.final(full_block.to_slice)
+              full_block.to_slice[0, take].copy_to(output + offset)
+            end
+          ensure
+            context.wipe
+          end
+          offset += take
+          counter &+= 1
         end
-        offset += take
-        counter &+= 1
+      ensure
+        # The absorbed seed (or masked DB) lives in base and in every clone of
+        # it, and full_block carries a whole digest out of the short block.
+        base.wipe
+        Secure.zeroize(full_block.to_slice)
       end
       nil
     end

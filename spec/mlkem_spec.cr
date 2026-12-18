@@ -231,6 +231,15 @@ describe Age::MLKEM768 do
       assert_raises(Age::Error) { Age::MLKEM768.encapsulate(MLKEM_KAT_EK.hexbytes, Bytes.new(31)) }
     end
 
+    it "leaves a caller-supplied message seed intact" do
+      seed = MLKEM_KAT_M.hexbytes
+      original = seed.dup
+
+      Age::MLKEM768.encapsulate(MLKEM_KAT_EK.hexbytes, seed)
+
+      assert_equal original.hexstring, seed.hexstring
+    end
+
     it "rejects an encapsulation key with an unreduced coefficient" do
       # The first 12-bit coefficient is bytes[0] | ((bytes[1] & 0x0f) << 8);
       # forcing it to 4095 makes it larger than q, which ML-KEM-768 forbids.

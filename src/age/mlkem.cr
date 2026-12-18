@@ -614,7 +614,14 @@ module Age
 
     # Encapsulation with a random message seed, FIPS 203 ML-KEM.Encaps.
     def self.encapsulate(ek : Bytes) : {Bytes, Bytes}
-      encapsulate(ek, Random::Secure.random_bytes(MESSAGE_SIZE))
+      seed = Random::Secure.random_bytes(MESSAGE_SIZE)
+      begin
+        # The seeded overload dups and wipes its own copy of the seed, so the
+        # random bytes generated here are this call's to wipe.
+        encapsulate(ek, seed)
+      ensure
+        Secure.zeroize(seed)
+      end
     end
 
     # ML-KEM.Decaps (Algorithm 18) with implicit rejection.

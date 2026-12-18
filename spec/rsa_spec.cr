@@ -267,6 +267,14 @@ describe Age::RSA do
       refute_equal first.hexstring, random.hexstring
     end
 
+    it "leaves a caller-supplied OAEP seed intact" do
+      seed = rsa_hex(RSA_SEED)
+
+      Age::RSA.oaep_encrypt(rsa_hex(RSA_N), rsa_hex(RSA_E), rsa_hex(RSA_MSG), RSA_LABEL, seed)
+
+      assert_equal rsa_hex(RSA_SEED).hexstring, seed.hexstring
+    end
+
     it "encrypts an empty message into the smallest usable modulus" do
       ciphertext = Age::RSA.oaep_encrypt(
         rsa_hex(RSA_N_528), rsa_hex(RSA_E), Bytes.empty, RSA_LABEL, rsa_hex(RSA_SEED))

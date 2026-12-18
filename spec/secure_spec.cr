@@ -57,3 +57,64 @@ describe Age::Secure do
     end
   end
 end
+
+# Lifecycle of the helpers that hold secret data in their own buffers: what
+# they wipe is theirs, and what the caller gets back survives the wipe.
+describe "wipe lifecycle" do
+  it "wipes a SHA-512 context's state and counters" do
+    one = Age::SHA512::Context.new
+    one.update("secret one".to_slice)
+    two = Age::SHA512::Context.new
+    two.update(("another secret " * 20).to_slice)
+
+    one.wipe
+    one.wipe
+    two.wipe
+
+    # Nothing of the absorbed input survives: contexts that hashed different
+    # secrets now agree, and the value is neither a real digest nor what a
+    # plain reset would give.
+    wiped_one = one.final
+    wiped_two = two.final
+    assert_equal wiped_two.hexstring, wiped_one.hexstring
+    refute_equal Age::SHA512.digest("secret one".to_slice).hexstring, wiped_one.hexstring
+    refute_equal Age::SHA512.digest(Bytes.empty).hexstring, wiped_one.hexstring
+
+    one.reset
+    one.update("abc".to_slice)
+    assert_equal Age::SHA512.digest("abc".to_slice).hexstring, one.final.hexstring
+  end
+
+  it "keeps one-shot hash destinations intact outside the digest" do
+    data = "abc".to_slice
+
+    dst = Bytes.new(40, 0xAA_u8)
+    Age::SHA256.digest(data, dst)
+    assert_equal Age::SHA256.digest(data).hexstring, dst[0, 32].hexstring
+    assert_equal Bytes.new(8, 0xAA_u8).hexstring, dst[32, 8].hexstring
+
+    dst = Bytes.new(72, 0xAA_u8)
+    Age::SHA512.digest(data, dst)
+    assert_equal Age::SHA512.digest(data).hexstring, dst[0, 64].hexstring
+    assert_equal Bytes.new(8, 0xAA_u8).hexstring, dst[64, 8].hexstring
+
+    dst = Bytes.new(40, 0xAA_u8)
+    Age::SHA3::SHA3256.digest(data, dst)
+    assert_equal Age::SHA3::SHA3256.digest(data).hexstring, dst[0, 32].hexstring
+    assert_equal Bytes.new(8, 0xAA_u8).hexstring, dst[32, 8].hexstring
+
+    # SHAKE fills exactly the destination it is given.
+    dst = Bytes.new(40, 0xAA_u8)
+    Age::SHA3::SHAKE256.digest(data, dst)
+    assert_equal Age::SHA3::SHAKE256.digest(data, 40).hexstring, dst.hexstring
+  end
+
+  it "raises for a too-short destination and leaves it untouched" do
+    dst = Bytes.new(8, 0xAA_u8)
+    assert_raises(IndexError) { Age::SHA256.digest("abc".to_slice, dst) }
+    assert_raises(IndexError) { Age::SHA512.digest("abc".to_slice, dst) }
+    assert_raises(IndexError) { Age::SHA3::SHA3256.digest("abc".to_slice, dst) }
+    assert_raises(IndexError) { Age::SHA3::SHA3512.digest("abc".to_slice, dst) }
+    assert_equal Bytes.new(8, 0xAA_u8).hexstring, dst.hexstring
+  end
+end
