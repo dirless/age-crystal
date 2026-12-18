@@ -12,15 +12,16 @@ set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"
 # -c core.quotePath=false: otherwise paths with non-ASCII bytes arrive
 # C-quoted and match nothing below, silently skipping the gate.
-if ! git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR | grep -qE '\.cr$|(^|/)shard\.(yml|lock)$|^\.ameba\.yml$'; then
+if ! git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRD | grep -qE '\.cr$|(^|/)shard\.(yml|lock)$|^\.ameba\.yml$'; then
   exit 0
 fi
 AMEBA=lib/ameba/bin/ameba
 fail=0
-if [ ! -x "$AMEBA" ]; then
-  # `shards install` only drops ameba's source here, so build the lint binary
-  # once and reuse it on later commits.
-  echo "pre-commit: building $AMEBA from lib/ameba/bin/ameba.cr (one-time)" >&2
+# `shards install` only drops ameba's source here, so build the lint binary
+# ourselves. It is reused until ameba's sources or the lock move, so a pinned
+# bump can never leave local lint running a stale binary while CI rebuilds.
+if [ ! -x "$AMEBA" ] || [ -n "$(find lib/ameba shard.lock -newer "$AMEBA" 2>/dev/null)" ]; then
+  echo "pre-commit: building $AMEBA from lib/ameba/bin/ameba.cr" >&2
   if ! crystal build lib/ameba/bin/ameba.cr -o "$AMEBA"; then
     echo "pre-commit: cannot build ameba; run \`shards install\` first" >&2
     exit 1

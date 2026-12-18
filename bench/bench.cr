@@ -120,8 +120,10 @@ if budgets
 
     label = parts[0]
     budget = parts[1].to_f?
-    unless budget
-      abort "AGE_BENCH_MAX_US: #{parts[1].inspect} is not a number in #{entry.inspect}"
+    # NaN parses as a number and both comparisons against it are false, so a
+    # non-finite or negative budget would print OVER and still exit 0.
+    unless budget && budget.finite? && budget >= 0
+      abort "AGE_BENCH_MAX_US: #{parts[1].inspect} is not a finite, non-negative number of microseconds in #{entry.inspect}"
     end
 
     measured = BenchBudgets::TIMINGS[label]?
