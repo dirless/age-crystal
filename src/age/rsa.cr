@@ -463,6 +463,9 @@ module Age
           candidate = 0
           while candidate < 16
             mask = eq_mask(candidate.to_u32, digit.to_u32)
+            mask_slot = mask
+            Atomic::Ops.store(pointerof(mask_slot), mask, :monotonic, true)
+            mask = Atomic::Ops.load(pointerof(mask_slot), :monotonic, true)
             i = 0
             while i < len
               selected[i] = (selected[i] & ~mask) | (table[candidate][i] & mask)
@@ -739,6 +742,9 @@ module Age
           i += 1
         end
         mask = 0_u32 &- (1_u32 &- borrow.to_u32)
+        mask_slot = mask
+        Atomic::Ops.store(pointerof(mask_slot), mask, :monotonic, true)
+        mask = Atomic::Ops.load(pointerof(mask_slot), :monotonic, true)
         i = 0
         while i <= len
           rem[i] = (diff[i] & mask) | (rem[i] & ~mask)
