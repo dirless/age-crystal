@@ -159,4 +159,25 @@ describe "public API integration" do
       end
     end
   end
+
+  describe "streaming failures" do
+    it "leaves an authenticated plaintext prefix in the output when a later chunk fails" do
+      # STREAM writes each 64 KiB chunk as soon as it authenticates, so a file
+      # corrupted near the end leaves a plaintext prefix in the output before
+      # the error. That is inherent to constant-memory streaming (Go behaves the
+      # same), and the README tells callers to discard the output on failure.
+      keypair = Age.keygen
+      plaintext = Random::Secure.random_bytes(200_000)
+      sealed = Age.encrypt(plaintext, keypair.public_key)
+      sealed[sealed.size - 100] &+= 1
+
+      output = IO::Memory.new
+      assert_raises(Age::Error) { Age.decrypt(IO::Memory.new(sealed), output, keypair) }
+
+      recovered = output.to_slice
+      assert_equal 3 * Age::Stream::CHUNK_SIZE, recovered.size
+      assert recovered.size < plaintext.size
+      assert_equal plaintext[0, recovered.size].hexstring, recovered.hexstring
+    end
+  end
 end

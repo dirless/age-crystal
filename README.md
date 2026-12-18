@@ -71,6 +71,27 @@ File.open("secret.tar.age", "r") do |input|
 end
 ```
 
+Decryption writes each 64 KiB chunk as soon as it authenticates, so a file
+corrupted near the end has already left a plaintext prefix in the output by the
+time `Age::Error` is raised. That is inherent to constant-memory streaming (the
+Go implementation behaves the same way). Treat any error as fatal for the whole
+output: discard it, or decrypt to a temporary file and rename it only after
+`Age.decrypt` returns:
+
+```crystal
+begin
+  File.open("secret.tar.age", "r") do |input|
+    File.open("secret.tar.tmp", "w") do |output|
+      Age.decrypt(input, output, keypair)
+    end
+  end
+  File.rename("secret.tar.tmp", "secret.tar")
+rescue error
+  File.delete?("secret.tar.tmp")
+  raise error
+end
+```
+
 ### Passphrases
 
 The same API accepts a passphrase, which writes an `scrypt` stanza instead of an
@@ -88,6 +109,17 @@ ciphertext = Age.encrypt("hello world", "passphrase", log_n: 14)
 An scrypt stanza must be the only stanza in a header, so mixing a passphrase
 recipient with other recipients raises `Age::Error`.
 
+`Age.decrypt(data, passphrase)` caps the stanza's work factor at
+`Scrypt::DEFAULT_MAX_LOG_N` (22), which bounds what a hostile file can demand:
+at the cap one decryption costs about 11 seconds and 4 GiB of peak memory. With
+a tighter budget, wrap the passphrase in an `Age::ScryptIdentity` and lower the
+ceiling; a stanza asking for more is refused:
+
+```crystal
+identity = Age::ScryptIdentity.new("correct horse battery staple", max_log_n: 18)
+Age.decrypt(ciphertext, identity)
+```
+
 ### Multiple recipients
 
 Every recipient gets its own stanza wrapping the same file key, so any one of the
@@ -96,7 +128,9 @@ matching identities can decrypt:
 ```crystal
 Age.encrypt("shared", [alice.public_key, bob.public_key])
 
-# Any mix of recipient types, as long as no scrypt recipient is among them.
+# Any mix of recipient types, except that a scrypt recipient must be the only
+# one, and a post-quantum recipient cannot sit next to a classical one because
+# that would downgrade the file to the classical stanza.
 Age.encrypt("shared", [
   Age::X25519Recipient.new(alice.public_key),
   Age::SSH::Recipient.new(File.read("bob.pub")),
@@ -155,6 +189,10 @@ Age.decrypt_string(sealed, identity)
 `Age.encrypt` writes all of them; `#wrap` raises when a plugin answers with more
 than one stanza. Interactive messages (passphrase prompts, touch confirmation) are
 answered `fail` and raise `Age::Error`, so only non-interactive plugins work.
+
+Plugin I/O and exit have no timeout: a plugin that ignores EOF on stdin and
+never exits blocks the call indefinitely (Go's client has no timeout either),
+so run only plugin binaries you trust.
 
 ### Post-quantum recipients
 
@@ -332,7 +370,12 @@ because memory use does not follow the payload size.
 
 ## Error handling
 
-All functions raise `Age::Error` on failure (bad key format, decryption mismatch, etc.).
+Most failures raise `Age::Error`: bad key format, a decryption mismatch, a
+malformed header, or a strict armor violation. Two cases differ on purpose.
+The `IO` overloads propagate `IO::Error` from the underlying streams unchanged,
+and misuse at construction or wrap time raises `ArgumentError` instead (scrypt
+work factors outside 1..30, a wrong file-key size handed to a raw stanza wrap),
+because those are caller bugs rather than data failures.
 
 ## Testing
 
