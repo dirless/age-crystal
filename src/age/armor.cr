@@ -146,7 +146,11 @@ module Age
         @finished
       end
 
+      # Pushes every complete line staged so far to the wrapped IO. The partial
+      # (under 48 bytes) input line stays buffered, since padding mid-stream
+      # would corrupt the output; `finish` flushes it.
       def flush : Nil
+        flush_staging
         @io.flush
       end
 

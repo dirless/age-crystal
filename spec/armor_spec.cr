@@ -101,6 +101,23 @@ describe Age::Armor do
     end
   end
 
+  describe "Writer" do
+    it "flushes staged base64 lines to the underlying IO" do
+      output = IO::Memory.new
+      writer = Age::Armor::Writer.new(output)
+      writer.write(Random::Secure.random_bytes(1000))
+      writer.flush
+
+      lines = output.to_s.lines(chomp: true)
+      assert_equal Age::Armor::BEGIN_MARKER, lines.first
+      # 1000 bytes are 20 complete 64-column lines plus a 40-byte partial line
+      # that must stay buffered until finish, or mid-stream padding would
+      # corrupt the output.
+      assert_equal 21, lines.size
+      lines[1..].each { |line| assert_equal Age::Armor::LINE_WIDTH, line.size }
+    end
+  end
+
   describe "round trip" do
     it "survives encode and Reader for tricky sizes" do
       {0, 1, 2, 3, 47, 48, 49, 96, 1024}.each do |size|
