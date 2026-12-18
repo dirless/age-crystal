@@ -207,6 +207,56 @@ private def fuzz_ssh_container : Bytes
   io.to_slice
 end
 
+# Deterministic ssh-rsa key material: a 2048-bit modulus and the fixed public
+# exponent 65537, with CRT fields that deliberately do not belong to the
+# modulus so the parser's fallback stays reachable. SSH mpints are
+# non-negative, so the values carry a leading zero byte before the top bit.
+private def fuzz_ssh_rsa_bytes(size : Int32, tag : UInt8) : Bytes
+  bytes = Bytes.new(size)
+  size.times { |i| bytes[i] = (i * 31 + tag * 7 + 13).to_u8! }
+  bytes[0] = 0x00_u8
+  bytes[1] = 0xff_u8
+  bytes
+end
+
+# A deterministic ssh-rsa key container and authorized_keys line, built by
+# hand so the spec needs no ssh-keygen. Seeding the parser with it mutates the
+# mpints (n, e, d), the CRT fields (iqmp, p, q) and the agreement between the
+# public blob and the private section, none of which the ed25519 seed has.
+private def fuzz_ssh_rsa_wire : Bytes
+  io = IO::Memory.new
+  fuzz_ssh_string(io, "ssh-rsa".to_slice)
+  fuzz_ssh_string(io, Bytes[0x01_u8, 0x00_u8, 0x01_u8])
+  fuzz_ssh_string(io, fuzz_ssh_rsa_bytes(257, 1_u8))
+  io.to_slice
+end
+
+private def fuzz_ssh_rsa_container : Bytes
+  modulus = fuzz_ssh_rsa_bytes(257, 1_u8)
+  exponent = Bytes[0x01_u8, 0x00_u8, 0x01_u8]
+  private_section = IO::Memory.new
+  private_section.write_bytes(0x01020304_u32, IO::ByteFormat::BigEndian)
+  private_section.write_bytes(0x01020304_u32, IO::ByteFormat::BigEndian)
+  fuzz_ssh_string(private_section, "ssh-rsa".to_slice)
+  fuzz_ssh_string(private_section, modulus)
+  fuzz_ssh_string(private_section, exponent)
+  fuzz_ssh_string(private_section, fuzz_ssh_rsa_bytes(257, 2_u8))
+  fuzz_ssh_string(private_section, fuzz_ssh_rsa_bytes(129, 3_u8))
+  fuzz_ssh_string(private_section, fuzz_ssh_rsa_bytes(129, 4_u8))
+  fuzz_ssh_string(private_section, fuzz_ssh_rsa_bytes(129, 5_u8))
+  fuzz_ssh_string(private_section, "c".to_slice)
+  private_section.write(Bytes[1, 2, 3])
+  io = IO::Memory.new
+  io.write("openssh-key-v1\0".to_slice)
+  fuzz_ssh_string(io, "none".to_slice)
+  fuzz_ssh_string(io, "none".to_slice)
+  fuzz_ssh_string(io, Bytes.empty)
+  io.write_bytes(1_u32, IO::ByteFormat::BigEndian)
+  fuzz_ssh_string(io, fuzz_ssh_rsa_wire)
+  fuzz_ssh_string(io, private_section.to_slice)
+  io.to_slice
+end
+
 private def fuzz_ssh_armor(blob : Bytes) : String
   body = Base64.strict_encode(blob).scan(/.{1,70}/).map(&.[0]).join('\n')
   "-----BEGIN OPENSSH PRIVATE KEY-----\n#{body}\n-----END OPENSSH PRIVATE KEY-----\n"
@@ -336,13 +386,19 @@ describe "Age.decrypt hostile input" do
 
   it "rejects mutated ssh private keys, public keys and ssh stanzas" do
     rng = Random.new(FUZZ_SEED + 7)
-    container = fuzz_ssh_container
-    pem = fuzz_ssh_armor(container)
-    wire = fuzz_ssh_wire
-    line = "ssh-ed25519 #{Base64.strict_encode(wire)} comment"
+    # Both key types seed the parsers, so the ssh-rsa mpints and CRT fields get
+    # mutated next to the ed25519 seed.
+    seeds = {
+      {fuzz_ssh_container, fuzz_ssh_wire, "ssh-ed25519"},
+      {fuzz_ssh_rsa_container, fuzz_ssh_rsa_wire, "ssh-rsa"},
+    }
     heavy = {FUZZ_ITERATIONS // 4, 20}.max
 
     FUZZ_ITERATIONS.times do |iteration|
+      container, wire, key_type = seeds[iteration % seeds.size]
+      pem = fuzz_ssh_armor(container)
+      line = "#{key_type} #{Base64.strict_encode(wire)} comment"
+
       text = if rng.rand(2) == 0
                String.new(fuzz_mutate(rng, pem.to_slice))
              else
@@ -353,9 +409,10 @@ describe "Age.decrypt hostile input" do
       fuzz_guard("SSH.parse_public_key", iteration, public_line.to_slice.hexstring[0, 192]) { Age::SSH.parse_public_key(public_line) }
     end
 
-    identity = Age::SSH::Identity.new(pem)
+    container, wire, key_type = seeds[0]
+    identity = Age::SSH::Identity.new(fuzz_ssh_armor(container))
     file_key = Bytes.new(16, &.to_u8)
-    base = Age::SSH::Recipient.new(line).wrap(file_key)
+    base = Age::SSH::Recipient.new("#{key_type} #{Base64.strict_encode(wire)} comment").wrap(file_key)
     heavy.times do |iteration|
       stanza = fuzz_stanza(rng, base)
       fuzz_guard("SSH::Identity#unwrap", iteration, fuzz_describe(stanza)) { identity.unwrap([stanza]) }

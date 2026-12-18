@@ -92,6 +92,37 @@ private def armor_decode_trickled(armored : String, step : Int32) : Bytes
   output.to_slice
 end
 
+# Hands out the data in exactly two reads, split at `cut`, so a read boundary
+# can be forced between any two bytes of the armor text.
+private class CutIO < IO
+  def initialize(@data : Bytes, @cut : Int32)
+    @pos = 0
+  end
+
+  def read(slice : Bytes) : Int32
+    stop = @pos < @cut ? @cut : @data.size
+    count = Math.min(Math.min(stop - @pos, slice.size), @data.size - @pos)
+    @data[@pos, count].copy_to(slice)
+    @pos += count
+    count
+  end
+
+  def write(slice : Bytes) : NoReturn
+    raise IO::Error.new "read only"
+  end
+end
+
+# Decodes armored text that arrives in two reads split at `cut` bytes.
+private def armor_decode_cut(armored : String, cut : Int32) : Bytes
+  reader = Age::Armor::Reader.new(CutIO.new(armored.to_slice, cut))
+  output = IO::Memory.new
+  buffer = Bytes.new(1024)
+  while (n = reader.read(buffer)) > 0
+    output.write(buffer[0, n])
+  end
+  output.to_slice
+end
+
 # True when the installed age CLI reports at least `major.minor`, so version
 # specific probes can skip instead of failing on an older binary.
 private def age_cli_at_least?(major : Int32, minor : Int32) : Bool
@@ -401,6 +432,35 @@ describe Age::Armor do
 
         assert_equal 250 * 48 + last * 3 // 4, armor_decode(text).size, "gap #{gap}"
       end
+    end
+
+    it "decodes when the end marker and trailer coalesce into one read" do
+      data = Random::Secure.random_bytes(150)
+      armored = String.new(Age::Armor.encode(data)) + " \t\n"
+      # The read boundary lands at the end marker, so the marker and the
+      # trailing whitespace arrive together in the second read.
+      cut = armored.size - 3 - (Age::Armor::END_MARKER.size + 1)
+      assert_equal data.hexstring, armor_decode_cut(armored, cut).hexstring
+    end
+
+    it "decodes when a read boundary splits the end marker" do
+      data = Random::Secure.random_bytes(150)
+      armored = String.new(Age::Armor.encode(data)) + " \t\n"
+      cut = armored.size - 3 - (Age::Armor::END_MARKER.size + 1) + 18
+      assert_equal data.hexstring, armor_decode_cut(armored, cut).hexstring
+    end
+
+    it "decodes when a read boundary separates the end marker from its trailer" do
+      data = Random::Secure.random_bytes(150)
+      armored = String.new(Age::Armor.encode(data)) + " \t\n"
+      cut = armored.size - 3
+      assert_equal data.hexstring, armor_decode_cut(armored, cut).hexstring
+    end
+
+    it "decodes when reads arrive in 65-byte pieces" do
+      data = Random::Secure.random_bytes(200)
+      armored = String.new(Age::Armor.encode(data)) + "\n"
+      assert_equal data.hexstring, armor_decode_trickled(armored, 65).hexstring
     end
   end
 
