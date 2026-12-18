@@ -80,6 +80,32 @@ private def armor_file_with_remainder(public_key : Age::PublicKey, remainder : I
   raise "no small plaintext leaves armored remainder #{remainder}"
 end
 
+# Decodes armored text whose input arrives in reads of at most `step` bytes,
+# so every read boundary inside the end marker and trailer gets exercised.
+private def armor_decode_trickled(armored : String, step : Int32) : Bytes
+  reader = Age::Armor::Reader.new(TrickleIO.new(armored.to_slice, step))
+  output = IO::Memory.new
+  buffer = Bytes.new(1024)
+  while (n = reader.read(buffer)) > 0
+    output.write(buffer[0, n])
+  end
+  output.to_slice
+end
+
+# True when the installed age CLI reports at least `major.minor`, so version
+# specific probes can skip instead of failing on an older binary.
+private def age_cli_at_least?(major : Int32, minor : Int32) : Bool
+  cli = ARMOR_AGE_CLI || return false
+  captured = IO::Memory.new
+  status = Process.run(cli, args: ["--version"], output: captured, error: Process::Redirect::Close)
+  return false unless status.success?
+  match = captured.to_s.match(/(\d+)\.(\d+)/)
+  return false unless match
+  found_major = match[1].to_i
+  found_minor = match[2].to_i
+  found_major > major || (found_major == major && found_minor >= minor)
+end
+
 describe Age::Armor do
   describe ".encode" do
     it "estimates the armored size in Int64 without overflowing near 2 GiB" do
@@ -208,7 +234,7 @@ describe Age::Armor do
       assert_equal data.hexstring, armor_read_in_steps(armored, 4096).hexstring
     end
 
-    it "streams an armor larger than the skipped-text cap" do
+    it "streams an armored age file larger than the input buffer" do
       keypair = Age.keygen
       plaintext = Random::Secure.random_bytes(1_100_000)
       reader = Age::Armor::Reader.new(IO::Memory.new(Age::Armor.encode(Age.encrypt(plaintext, keypair.public_key))))
@@ -238,10 +264,10 @@ describe Age::Armor do
       assert_equal 0, reader.read(Bytes.new(16))
     end
 
-    it "skips text around the armor" do
+    it "rejects text pasted around the armor" do
       armored = String.new(Age::Armor.encode("wrapped".to_slice))
       pasted = "Sure, here is your file:\n\n#{armored}\nLet me know if that helps.\n"
-      assert_equal "wrapped", String.new(armor_decode(pasted))
+      assert_raises(Age::Error) { armor_decode(pasted) }
     end
 
     it "accepts CRLF line endings" do
@@ -249,10 +275,10 @@ describe Age::Armor do
       assert_equal "crlf", String.new(armor_decode(armored))
     end
 
-    it "accepts surrounding whitespace on the markers" do
+    it "rejects whitespace around the marker lines" do
       armored = String.new(Age::Armor.encode("padded".to_slice))
-      mangled = armored.lines(chomp: true).map { |line| "  #{line}  " }.join('\n')
-      assert_equal "padded", String.new(armor_decode(mangled))
+      mangled = armored.lines(chomp: true).map { |line| "  #{line}  " }.join('\n') + '\n'
+      assert_raises(Age::Error) { armor_decode(mangled) }
     end
 
     it "rejects a one-byte final line with flipped unused bits" do
@@ -328,15 +354,127 @@ describe Age::Armor do
       assert_raises(Age::Error) { armor_decode(wide) }
     end
 
-    it "skips a leading line longer than the input buffer" do
+    it "rejects a long text preamble before the armor" do
       armored = String.new(Age::Armor.encode("long preamble".to_slice))
       pasted = ("x" * 20_000) + "\n" + armored
-      assert_equal "long preamble", String.new(armor_decode(pasted))
+      assert_raises(Age::Error) { armor_decode(pasted) }
     end
 
-    it "raises instead of buffering too much leading text" do
-      junk = "x" * (Age::Armor::MAX_SKIPPED + 1)
-      assert_raises(Age::Error) { armor_decode(junk) }
+    it "rejects leading whitespace beyond the cap" do
+      armored = String.new(Age::Armor.encode("cap".to_slice))
+      assert_raises(Age::Error) { armor_decode((" " * Age::Armor::MAX_WHITESPACE) + "\n" + armored) }
+    end
+
+    it "accepts leading whitespace up to the cap" do
+      armored = String.new(Age::Armor.encode("cap".to_slice))
+      padded = (" " * (Age::Armor::MAX_WHITESPACE - 1)) + "\n" + armored
+      assert_equal "cap", String.new(armor_decode(padded))
+    end
+
+    it "decodes when the end marker and trailer split across reads" do
+      data = Random::Secure.random_bytes(200)
+      armored = String.new(Age::Armor.encode(data)) + " \t\n"
+      {1, 2, 7, 33, 35, 64, 65, 66, 128}.each do |step|
+        assert_equal data.hexstring, armor_decode_trickled(armored, step).hexstring, "step #{step}"
+      end
+    end
+
+    it "rejects trailing data that splits across reads" do
+      armored = String.new(Age::Armor.encode("split".to_slice)) + "GARBAGE\n"
+      {1, 2, 33, 65}.each do |step|
+        assert_raises(Age::Error) { armor_decode_trickled(armored, step) }
+      end
+    end
+
+    it "decodes when the end marker straddles the input buffer refill" do
+      # The reader refills its 16 KiB input buffer under the body, so place the
+      # end marker on and around that boundary: 250 full body lines plus a
+      # short closing line, shifted by a leading whitespace line.
+      boundary = Age::Armor::Reader::INPUT_SIZE
+      (0..40).each do |gap|
+        wanted = boundary - gap - 36 - 65 * 250 - 1 - 1
+        last = Math.min(64, wanted // 4 * 4)
+        last = 4 if last < 4
+        pad = wanted - last
+        body = Array.new(250, "A" * 64) + ["A" * last]
+        text = "#{" " * pad}\n#{Age::Armor::BEGIN_MARKER}\n#{body.join('\n')}\n#{Age::Armor::END_MARKER}\n"
+
+        assert_equal 250 * 48 + last * 3 // 4, armor_decode(text).size, "gap #{gap}"
+      end
+    end
+  end
+
+  # One spec per row of the differential table against age v1.4.0's armor
+  # reader: the strict RFC 7468 structure it enforces and we now match.
+  describe "strict structure" do
+    it "accepts an unchanged armored file" do
+      assert_equal "a", String.new(armor_decode(armor_with_body("YQ==")))
+    end
+
+    it "rejects data after the end marker" do
+      assert_raises(Age::Error) { armor_decode(armor_with_body("YQ==") + "GARBAGE\n") }
+    end
+
+    it "accepts short whitespace after the end marker" do
+      assert_equal "a", String.new(armor_decode(armor_with_body("YQ==") + " \n"))
+    end
+
+    it "accepts 1023 spaces after the end marker" do
+      assert_equal "a", String.new(armor_decode(armor_with_body("YQ==") + " " * 1023))
+    end
+
+    it "rejects 1024 spaces after the end marker" do
+      assert_raises(Age::Error) { armor_decode(armor_with_body("YQ==") + " " * 1024) }
+    end
+
+    it "rejects text before the begin marker" do
+      assert_raises(Age::Error) { armor_decode("GARBAGE\n" + armor_with_body("YQ==")) }
+    end
+
+    it "accepts blank lines before the begin marker" do
+      assert_equal "a", String.new(armor_decode("\n\n" + armor_with_body("YQ==")))
+    end
+
+    it "accepts CRLF line endings throughout the file" do
+      crlf = armor_with_body("YQ==").gsub('\n', "\r\n")
+      assert_equal "a", String.new(armor_decode(crlf))
+    end
+
+    it "rejects a trailing space on a body line" do
+      assert_raises(Age::Error) { armor_decode(armor_with_body("A" * 64 + " ")) }
+    end
+
+    it "rejects an empty line inside the body" do
+      text = "#{Age::Armor::BEGIN_MARKER}\n#{"A" * 64}\n\n#{Age::Armor::END_MARKER}\n"
+      assert_raises(Age::Error) { armor_decode(text) }
+    end
+
+    it "rejects a full body line split into two half lines" do
+      text = "#{Age::Armor::BEGIN_MARKER}\n#{"A" * 32}\n#{"A" * 32}\n#{Age::Armor::END_MARKER}\n"
+      assert_raises(Age::Error) { armor_decode(text) }
+    end
+
+    it "rejects a body line of 128 characters" do
+      assert_raises(Age::Error) { armor_decode(armor_with_body("A" * 128)) }
+    end
+
+    it "accepts no newline after the end marker" do
+      assert_equal "a", String.new(armor_decode(armor_with_body("YQ==").rstrip('\n')))
+    end
+
+    it "rejects junk appended to the end marker" do
+      text = "#{Age::Armor::BEGIN_MARKER}\nYQ==\n#{Age::Armor::END_MARKER}xyz\n"
+      assert_raises(Age::Error) { armor_decode(text) }
+    end
+
+    it "rejects a space appended to the end marker" do
+      text = "#{Age::Armor::BEGIN_MARKER}\nYQ==\n#{Age::Armor::END_MARKER} \n"
+      assert_raises(Age::Error) { armor_decode(text) }
+    end
+
+    it "rejects a space appended to the begin marker" do
+      text = "#{Age::Armor::BEGIN_MARKER} \nYQ==\n#{Age::Armor::END_MARKER}\n"
+      assert_raises(Age::Error) { armor_decode(text) }
     end
   end
 
@@ -368,18 +506,25 @@ describe Age::Armor do
       assert_equal "armored path", Age.decrypt_string(armor_read_all(detected), keypair.secret_key)
     end
 
-    it "decodes armor preceded by pasted text" do
+    it "rejects armor preceded by pasted text" do
       keypair = Age.keygen
       ciphertext = Age.encrypt("pasted path", keypair.public_key)
       pasted = "Here you go:\n\n" + String.new(Age::Armor.encode(ciphertext))
 
+      # Not treated as armor, so decryption reports the usual header error.
       detected = Age::Armor.detect(IO::Memory.new(pasted))
-      assert_equal "pasted path", Age.decrypt_string(armor_read_all(detected), keypair.secret_key)
+      output = IO::Memory.new
+      IO.copy(detected, output)
+      assert_equal pasted, output.to_s
+      assert_raises(Age::Error) { Age.decrypt(pasted.to_slice, keypair) }
     end
 
-    it "raises instead of buffering too much leading text" do
-      junk = "y" * (Age::Armor::MAX_SKIPPED + 1)
-      assert_raises(Age::Error) { Age::Armor.detect(IO::Memory.new(junk)) }
+    it "passes a long text preamble through unchanged" do
+      junk = ("y" * 100 + "\n") * 1000
+      detected = Age::Armor.detect(IO::Memory.new(junk))
+      output = IO::Memory.new
+      IO.copy(detected, output)
+      assert_equal junk, output.to_s
     end
 
     it "still reports garbage as an age error downstream" do
@@ -446,6 +591,85 @@ describe Age::Armor do
             refute ok, "age CLI accepted #{label} for remainder #{remainder}"
           end
         end
+      end
+    end
+
+    it "agrees with the age CLI on strict armor structure" do
+      skip_cli "age CLI not installed" unless ARMOR_AGE_CLI
+      keypair = Age.keygen
+      file = armor_file_with_remainder(keypair.public_key, 1)
+      plaintext = Age.decrypt(file, keypair)
+      armored = String.new(Age::Armor.encode(file))
+      lines = armored.lines(chomp: true)
+
+      replace = ->(index : Int32, text : String) {
+        copy = lines.dup
+        copy[index] = text
+        copy.join('\n') + '\n'
+      }
+      split_second = lines[1][32, 32]
+      split_file = lines.dup
+      split_file[1] = lines[1][0, 32]
+      split_file.insert(2, split_second)
+      empty_line = lines.dup
+      empty_line.insert(2, "")
+
+      cases = {
+        "unchanged"                   => {armored, true},
+        "GARBAGE after END"           => {armored + "GARBAGE\n", false},
+        "short whitespace after END"  => {armored + " \n", true},
+        "1023 spaces after END"       => {armored + " " * 1023, true},
+        "1024 spaces after END"       => {armored + " " * 1024, false},
+        "text before BEGIN"           => {"GARBAGE\n" + armored, false},
+        "CRLF line endings"           => {armored.gsub('\n', "\r\n"), true},
+        "trailing space on body line" => {replace.call(1, lines[1] + " "), false},
+        "empty line inside the body"  => {empty_line.join('\n') + '\n', false},
+        "body line split in two"      => {split_file.join('\n') + '\n', false},
+        "128-char body line"          => {replace.call(1, "A" * 128), false},
+        "no newline after END"        => {armored[0...-1], true},
+        "END line plus xyz"           => {replace.call(-1, lines[-1] + "xyz"), false},
+        "END line plus a space"       => {replace.call(-1, lines[-1] + " "), false},
+        "BEGIN line plus a space"     => {replace.call(0, lines[0] + " "), false},
+      }
+
+      File.tempfile("age-identity") do |identity|
+        identity.print(keypair.secret_key.value)
+        identity.flush
+
+        cases.each do |label, (input, expected)|
+          if expected
+            assert_equal plaintext.hexstring, Age.decrypt(input.to_slice, keypair).hexstring, label
+          else
+            assert_raises(Age::Error) { Age.decrypt(input.to_slice, keypair) }
+          end
+
+          ok, recovered = armor_run_age_cli(["-d", "-i", identity.path], input.to_slice)
+          if expected
+            assert ok, "age CLI rejected #{label}"
+            assert_equal plaintext.hexstring, recovered.hexstring, label
+          else
+            refute ok, "age CLI accepted #{label}"
+          end
+        end
+      end
+    end
+
+    it "agrees with the age CLI on blank lines before the begin marker" do
+      skip_cli "age CLI not installed" unless ARMOR_AGE_CLI
+      skip "age CLI older than 1.4.0" unless age_cli_at_least?(1, 4)
+      keypair = Age.keygen
+      file = Age.encrypt("leading blank lines", keypair.public_key)
+      armored = "\n\n" + String.new(Age::Armor.encode(file))
+
+      assert_equal "leading blank lines", Age.decrypt_string(armored.to_slice, keypair)
+
+      File.tempfile("age-identity") do |identity|
+        identity.print(keypair.secret_key.value)
+        identity.flush
+
+        ok, recovered = armor_run_age_cli(["-d", "-i", identity.path], armored.to_slice)
+        assert ok, "age CLI rejected leading blank lines"
+        assert_equal "leading blank lines", String.new(recovered)
       end
     end
 

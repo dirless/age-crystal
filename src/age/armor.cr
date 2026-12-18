@@ -12,9 +12,10 @@ module Age
     CHUNK_SIZE = 48
     LINE_WIDTH = 64
 
-    # Cap on the text discarded while looking for the BEGIN marker, so hostile
-    # input cannot make the reader buffer without bound.
-    MAX_SKIPPED = 1 << 20
+    # Whitespace tolerated before the BEGIN marker and after the END marker,
+    # in bytes, as in Go's armor reader and CLI. Pasted text around the block
+    # is rejected outright.
+    MAX_WHITESPACE = 1024
 
     # Streams the armored form of input into output.
     # Reads one 64-column line worth of input at a time, so peak memory does not
@@ -43,26 +44,45 @@ module Age
     end
 
     # Wraps io so the caller reads binary age bytes whether io holds armored text
-    # or a binary age file. Only the first non-blank line is inspected, and the
-    # bytes consumed by that peek are pushed back rather than buffered whole.
+    # or a binary age file. Mirrors the age CLI's detection: the stream counts as
+    # armored when at most MAX_WHITESPACE whitespace bytes are followed by the
+    # BEGIN marker (the CLI peeks `1024 + len(Header)` bytes and trims
+    # whitespace). The scan stops at the first byte that rules armor out, so the
+    # version line of a binary age file ends it at once and no binary payload is
+    # ever buffered ahead of the decision.
     def self.detect(io : IO) : IO
       peeked = IO::Memory.new
-      loop do
-        line = io.gets('\n', limit: MAX_SKIPPED + 1, chomp: false)
-        return PrependIO.new(peeked.to_slice, io, peeked) if line.nil?
+      buffer = Bytes.new(BEGIN_MARKER.bytesize + 1)
+      whitespace = 0
+      matched = 0
+      started = false
 
-        peeked << line
-        stripped = line.strip
-        # The reader re-finds the BEGIN line itself, so hand it everything we read.
-        return Reader.new(PrependIO.new(peeked.to_slice, io, peeked)) if stripped.starts_with?(BEGIN_MARKER)
-        # A binary age file starts with the version line, and stopping here is
-        # what keeps a large binary payload from being buffered ahead of the
-        # format decision. Pasted text has no such marker, so it is skipped.
-        if stripped.starts_with?("age-encryption.org/")
-          return PrependIO.new(peeked.to_slice, io, peeked)
+      loop do
+        read = io.read(buffer)
+        break if read == 0
+
+        peeked.write(buffer[0, read])
+        buffer[0, read].each do |byte|
+          unless started
+            if whitespace_byte?(byte)
+              whitespace += 1
+              return PrependIO.new(peeked.to_slice, io, peeked) if whitespace > MAX_WHITESPACE
+              next
+            end
+            started = true
+          end
+          return PrependIO.new(peeked.to_slice, io, peeked) if byte != BEGIN_MARKER.byte_at(matched)
+          matched += 1
+          return Reader.new(PrependIO.new(peeked.to_slice, io, peeked)) if matched == BEGIN_MARKER.bytesize
         end
-        raise Age::Error.new("Invalid age armor: too much leading text") if peeked.size > MAX_SKIPPED
       end
+
+      PrependIO.new(peeked.to_slice, io, peeked)
+    end
+
+    private def self.whitespace_byte?(byte : UInt8) : Bool
+      byte == 0x20_u8 || byte == 0x09_u8 || byte == 0x0a_u8 || byte == 0x0b_u8 ||
+        byte == 0x0c_u8 || byte == 0x0d_u8
     end
 
     # Wraps an output stream so that everything written to it is armored.
@@ -161,23 +181,33 @@ module Age
       end
     end
 
-    # Decodes armored text into the age file bytes it wraps.
-    # Consecutive canonical body lines are decoded in one call, so a payload
-    # costs one decoder call per 12 KiB of body instead of one per 48 decoded
-    # bytes. Only one such group is held at a time, so memory stays bounded
-    # regardless of the sizes the caller reads with.
+    # Decodes armored text into the age file bytes it wraps, as strictly as Go's
+    # armor reader: the BEGIN and END lines must match the markers exactly (one
+    # trailing `\r` allowed for CRLF), body lines are non-empty, at most 64
+    # columns and strict canonical base64, and a line decoding to fewer than 48
+    # bytes must be followed directly by the END marker. Only whitespace is
+    # allowed before the BEGIN marker and after the END marker. Consecutive
+    # canonical body lines are decoded in one call, so a payload costs one
+    # decoder call per 12 KiB of body instead of one per 48 decoded bytes, and
+    # only one such group is held at a time, so memory stays bounded regardless
+    # of the sizes the caller reads with.
     class Reader < IO
       # Holds ~250 body lines, so one decoder call covers 12 KiB of output.
       INPUT_SIZE = 16_384
 
-      # The widest piece of a body line the parser looks at, matching the limit
-      # an IO#gets based reader would have used.
-      MAX_PIECE = LINE_WIDTH + 1
+      # The widest piece of a body line the parser looks at: 64 columns plus
+      # one CR and one LF, so a CRLF line still arrives as a single piece.
+      MAX_PIECE = LINE_WIDTH + 2
+
+      # Cap on one line read before the BEGIN marker, matching the bufio buffer
+      # Go's reader uses there.
+      LEADING_LINE_LIMIT = 4096
 
       @pending : Bytes
       @pending_pos : Int32
       @tail : Bytes?
       @done : Bool
+      @drain : Bool
 
       @input : Bytes
       @input_pos : Int32
@@ -192,13 +222,14 @@ module Age
         @pending_pos = 0
         @tail = nil
         @done = false
+        @drain = false
         @input = Bytes.new(INPUT_SIZE)
         @input_pos = 0
         @input_len = 0
         @eof = false
         @piece_start = 0
         @piece_terminated = false
-        skip_leading_lines
+        expect_begin_marker
       end
 
       def read(slice : Bytes) : Int32
@@ -235,18 +266,26 @@ module Age
         @pending[@pending_pos..]
       end
 
-      # Tolerates text pasted around the armor, but caps how much is discarded.
-      # This runs before any body byte is buffered, so it can still read whole
-      # lines through IO#gets without losing any of them.
-      private def skip_leading_lines
-        skipped = 0
+      # Only whitespace may precede the BEGIN marker, counted with its newline
+      # and capped at MAX_WHITESPACE bytes as in Go. The first line with any
+      # content must be the marker itself, so pasted text around the block is
+      # rejected; callers that want to clean up pasted text do it before calling
+      # `decrypt`. This runs before any body byte is buffered, so whole lines
+      # can be read through IO#gets without losing any of them.
+      private def expect_begin_marker : Nil
+        whitespace = 0
         loop do
-          raw = @io.gets('\n', limit: MAX_SKIPPED + 1, chomp: true)
-          raise Age::Error.new("Invalid age armor: missing begin marker") if raw.nil?
-          return if raw.strip.starts_with?(BEGIN_MARKER)
+          raw = @io.gets('\n', limit: LEADING_LINE_LIMIT, chomp: true)
+          raise Age::Error.new("Invalid age armor: unexpected EOF") if raw.nil?
 
-          skipped += raw.bytesize + 1
-          raise Age::Error.new("Invalid age armor: too much leading text") if skipped > MAX_SKIPPED
+          if raw.to_slice.all? { |byte| whitespace_byte?(byte) }
+            whitespace += raw.bytesize + 1
+            raise Age::Error.new("Invalid age armor: too much leading whitespace") if whitespace > MAX_WHITESPACE
+            next
+          end
+
+          raise Age::Error.new("Invalid age armor: invalid first line") unless raw == BEGIN_MARKER
+          return
         end
       end
 
@@ -256,6 +295,11 @@ module Age
           @tail = nil
           @pending = tail
           @pending_pos = 0
+          return
+        end
+
+        if @drain
+          drain_trailing
           return
         end
 
@@ -275,7 +319,7 @@ module Age
               emit_run(run_start, run_len)
               return
             end
-            raise Age::Error.new("Invalid age armor: missing end marker") if @eof
+            raise Age::Error.new("Invalid age armor: unexpected EOF") if @eof
             refill
             next
           end
@@ -286,38 +330,76 @@ module Age
             next
           end
 
-          stripped = String.new(line).strip
-          next if stripped.empty?
-          if stripped.starts_with?(END_MARKER)
-            finish_body(run_start, run_len)
-            return
-          end
-          if stripped.size > LINE_WIDTH
-            raise Age::Error.new("Invalid age armor: body line wider than #{LINE_WIDTH} characters")
-          end
-
-          queue_line(decode(stripped), run_start, run_len)
+          parse_body_line(line, run_start, run_len)
           return
         end
       end
 
+      # Handles one non-canonical body line: the END marker, a short closing
+      # line, or a full line only the per-line path can decode (CRLF and the
+      # like).
+      private def parse_body_line(line : Bytes, run_start : Int32, run_len : Int32) : Nil
+        line = chomp_cr(line)
+        if String.new(line) == END_MARKER
+          finish_body(run_start, run_len)
+          return
+        end
+
+        raise Age::Error.new("Invalid age armor: empty line in armored data") if line.empty?
+        raise Age::Error.new("Invalid age armor: column limit exceeded") if line.size > LINE_WIDTH
+        raise Age::Error.new("Invalid age armor: unexpected newline character") if line.includes?(0x0d_u8)
+
+        decoded = decode(String.new(line))
+        if decoded.size < CHUNK_SIZE
+          # A short closing line ends the body, and the END marker must follow
+          # it directly, exactly as Go's reader requires. The run is decoded
+          # out of the input buffer first, because looking for the closing
+          # line may refill the buffer and move the run bytes away, and
+          # nothing is queued before the check passes, so a bad closing line
+          # hands out no bytes at all.
+          run = run_len > 0 ? decode_run(run_start, run_len) : nil
+          require_end_marker
+          @drain = true
+          @tail = run ? decoded : nil
+          @pending = run || decoded
+          @pending_pos = 0
+          return
+        end
+
+        queue_line(decoded, run_start, run_len)
+      end
+
       # A canonical body line is exactly 64 base64 characters with its newline
-      # still in the buffer. Anything else (a short final line, CRLF, padding,
-      # surrounding whitespace) takes the per-line path.
+      # still in the buffer. Anything else (a short final line, CRLF, padding)
+      # takes the per-line path.
       private def canonical_line?(line : Bytes) : Bool
         @piece_terminated && line.size == LINE_WIDTH &&
           base64_char?(line[0]) && base64_char?(line[LINE_WIDTH - 1])
       end
 
-      # A body-less armor (as produced by encoding an empty payload) is a valid
-      # empty stream here, which is also what the age CLI accepts.
+      # The END marker closes the body. Go's reader checks and consumes the
+      # trailing bytes here (up to 1 KiB past the END line), but only after the
+      # decoded body bytes have been handed out.
       private def finish_body(run_start : Int32, run_len : Int32)
-        @done = true
         if run_len > 0
+          @drain = true
           emit_run(run_start, run_len)
         else
-          @pending = Bytes.empty
-          @pending_pos = 0
+          drain_trailing
+        end
+      end
+
+      # The line after a short closing line must be the END marker itself.
+      private def require_end_marker : Nil
+        loop do
+          line = take_piece
+          if line.nil?
+            raise Age::Error.new("Invalid age armor: unexpected EOF") if @eof
+            refill
+            next
+          end
+          raise Age::Error.new("Invalid age armor: invalid closing line") unless String.new(chomp_cr(line)) == END_MARKER
+          return
         end
       end
 
@@ -333,10 +415,46 @@ module Age
       end
 
       private def emit_run(start : Int32, length : Int32)
-        @pending = Base64.decode(@input[start, length])
+        @pending = decode_run(start, length)
         @pending_pos = 0
+      end
+
+      private def decode_run(start : Int32, length : Int32) : Bytes
+        Base64.decode(@input[start, length])
       rescue Base64::Error
         raise Age::Error.new("Invalid age armor: invalid base64 in body")
+      end
+
+      # Reads at most MAX_WHITESPACE bytes past the END marker and requires them
+      # to be whitespace, like Go ("trailing data after armored file" /
+      # "too much trailing whitespace"). The bytes are consumed, so the caller
+      # cannot keep reading the wrapped stream after the block; Go's reader
+      # over-reads the same way, through its bufio buffer.
+      private def drain_trailing : Nil
+        tail = Bytes.new(MAX_WHITESPACE)
+        total = 0
+
+        # The refill may already hold bytes that arrived past the END marker.
+        while @input_pos < @input_len && total < MAX_WHITESPACE
+          tail[total] = @input[@input_pos]
+          @input_pos += 1
+          total += 1
+        end
+
+        while total < MAX_WHITESPACE
+          read = @io.read(tail[total, MAX_WHITESPACE - total])
+          break if read == 0
+          total += read
+        end
+
+        total.times do |offset|
+          unless whitespace_byte?(tail[offset])
+            raise Age::Error.new("Invalid age armor: trailing data after armored file")
+          end
+        end
+        raise Age::Error.new("Invalid age armor: too much trailing whitespace") if total == MAX_WHITESPACE
+
+        @done = true
       end
 
       # The next newline-terminated piece of the body, as a view into the input
@@ -350,11 +468,13 @@ module Age
         start = @input_pos
 
         # One byte comparison recognises the common case, a line of exactly 64
-        # characters, without scanning its 64 bytes.
-        if start + MAX_PIECE <= @input_len && pointer[start + LINE_WIDTH] == 0x0a_u8
+        # columns, without scanning its 64 bytes. The newline at offset 64 is
+        # consumed with it (the CR of a CRLF line sits between them, which
+        # keeps this path from firing on such a line).
+        if start + LINE_WIDTH + 1 <= @input_len && pointer[start + LINE_WIDTH] == 0x0a_u8
           @piece_start = start
           @piece_terminated = true
-          @input_pos = start + MAX_PIECE
+          @input_pos = start + LINE_WIDTH + 1
           return @input[start, LINE_WIDTH]
         end
 
@@ -405,6 +525,17 @@ module Age
           return
         end
         @input_len += read
+      end
+
+      # One trailing `\r` is allowed, since CRLF line endings are a MAY that
+      # both Go and this reader accept.
+      private def chomp_cr(line : Bytes) : Bytes
+        line.size > 0 && line[-1] == 0x0d_u8 ? line[0, line.size - 1] : line
+      end
+
+      private def whitespace_byte?(byte : UInt8) : Bool
+        byte == 0x20_u8 || byte == 0x09_u8 || byte == 0x0a_u8 || byte == 0x0b_u8 ||
+          byte == 0x0c_u8 || byte == 0x0d_u8
       end
 
       private def base64_char?(byte : UInt8) : Bool

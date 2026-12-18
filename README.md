@@ -118,6 +118,11 @@ Age.encrypt(input, output, keypair.public_key, armor: true)
 Armor is streamed in both directions, so the constant-memory property holds for
 armored files too.
 
+Parsing is strict, matching the Go implementation: the marker lines must match
+exactly and only whitespace may surround the block (at most 1024 bytes before
+and after it). Text pasted around a copied block is rejected, not skipped, so
+trim a message down to the armor before decrypting.
+
 ### SSH recipients and identities
 
 SSH keys work in both directions for `ssh-ed25519` and `ssh-rsa` (2048 bits or
