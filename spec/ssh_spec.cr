@@ -806,6 +806,64 @@ describe Age::SSH do
     end
   end
 
+  describe "key validation" do
+    it "rejects a public exponent of zero" do
+      assert_raises(Age::Error) do
+        Age::SSH.parse_public_key(rsa_line(rsa_wire(Bytes[0], zero_padded(RSA_MODULUS_BODY, 1))))
+      end
+    end
+
+    it "rejects a public exponent of one" do
+      assert_raises(Age::Error) do
+        Age::SSH.parse_public_key(rsa_line(rsa_wire(Bytes[1], zero_padded(RSA_MODULUS_BODY, 1))))
+      end
+    end
+
+    it "rejects a public exponent of two" do
+      assert_raises(Age::Error) do
+        Age::SSH.parse_public_key(rsa_line(rsa_wire(Bytes[2], zero_padded(RSA_MODULUS_BODY, 1))))
+      end
+    end
+
+    it "rejects an even public exponent" do
+      assert_raises(Age::Error) do
+        Age::SSH.parse_public_key(rsa_line(rsa_wire(Bytes[1, 0, 0], zero_padded(RSA_MODULUS_BODY, 1))))
+      end
+    end
+
+    it "rejects an oversized public exponent" do
+      assert_raises(Age::Error) do
+        Age::SSH.parse_public_key(rsa_line(rsa_wire(Bytes[1, 0, 0, 0], zero_padded(RSA_MODULUS_BODY, 1))))
+      end
+    end
+
+    it "rejects an invalid exponent hidden behind redundant leading zeros" do
+      assert_raises(Age::Error) do
+        Age::SSH.parse_public_key(rsa_line(rsa_wire(Bytes[0, 0, 1], zero_padded(RSA_MODULUS_BODY, 1))))
+      end
+    end
+
+    it "accepts an odd exponent at the 24-bit ceiling" do
+      wire = rsa_wire(Bytes[0, 0xff, 0xff, 0xff], zero_padded(RSA_MODULUS_BODY, 1))
+      assert_equal wire, Age::SSH.parse_public_key(rsa_line(wire))
+    end
+
+    it "refuses to wrap to an ssh-rsa key with e = 1" do
+      line = rsa_line(rsa_wire(Bytes[1], zero_padded(RSA_MODULUS_BODY, 1)))
+      assert_raises(Age::Error) { Age::SSH.wrap(line, Bytes.new(16)) }
+      assert_raises(Age::Error) { Age::SSH::Recipient.new(line) }
+    end
+
+    it "rejects a private key whose embedded public exponent is invalid" do
+      outer = rsa_wire(Bytes[1, 0, 1], zero_padded(RSA_MODULUS_BODY, 1))
+      blob = rsa_private_section(zero_padded(RSA_MODULUS_BODY, 1), Bytes[1])
+      error = assert_raises(Age::Error) do
+        Age::SSH.parse_private_key(handmade_container(outer, blob))
+      end
+      assert_match(/exponent/, error.message.to_s)
+    end
+  end
+
   describe ".wrap_ed25519" do
     it "produces ciphertext the age CLI decrypts" do
       skip_cli "age CLI or ssh-keygen not installed" unless Process.find_executable("age") && Process.find_executable("ssh-keygen")

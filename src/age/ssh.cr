@@ -35,6 +35,10 @@ module Age
     # Decryption floor, matching crypto/rsa's default (GODEBUG rsa1024min):
     # Go refuses to encrypt below 2048 bits but still opens older 1024-bit files.
     RSA_MIN_DECRYPT_BITS = 1024
+    # Public exponent ceiling, matching Go's x/crypto/ssh parseRSA, which
+    # rejects an exponent wider than 24 bits ("exponent too large") next to
+    # the RFC 4253 section 6.6 rule that e must be odd and at least 3.
+    RSA_MAX_EXPONENT_BYTES = 3
 
     # OpenSSH private key armor and container markers.
     PRIVATE_KEY_BEGIN = "-----BEGIN OPENSSH PRIVATE KEY-----"
@@ -163,9 +167,30 @@ module Age
       raise Error.new("SSH public key is not an RSA key") unless type == RSA_TYPE
 
       exponent, rest = read_mpint(rest, 0)
+      check_rsa_exponent(exponent)
       modulus, rest = read_mpint(rest, 0)
       raise Error.new("Trailing data in ssh-rsa public key") unless rest.empty?
       {modulus, exponent}
+    end
+
+    # Validates the public exponent of an ssh-rsa key the way Go's
+    # x/crypto/ssh parseRSA does: odd, at least 3 (RFC 4253 section 6.6) and
+    # at most 24 bits. e = 1 turns the OAEP block into the ciphertext itself,
+    # so anyone holding the public key can undo the masking with public MGF1
+    # and recover the file key; even exponents are never valid RSA, and a huge
+    # exponent lets a crafted key choose the public modexp work. The exponent
+    # is public, so plain arithmetic is fine here.
+    private def self.check_rsa_exponent(exponent : Bytes) : Nil
+      start = 0
+      while start < exponent.size && exponent[start] == 0_u8
+        start += 1
+      end
+      raise Error.new("Invalid ssh-rsa public exponent: too large") if exponent.size - start > RSA_MAX_EXPONENT_BYTES
+      value = 0_u32
+      (start...exponent.size).each { |i| value = (value << 8) | exponent[i] }
+      unless value >= 3 && value.odd?
+        raise Error.new("Invalid ssh-rsa public exponent: must be odd and at least 3")
+      end
     end
 
     # Re-encodes an ssh-rsa wire key the way Go's `Marshal` does (minimal
@@ -398,6 +423,10 @@ module Age
     private def self.parse_rsa_private(public_wire : Bytes, bytes : Bytes) : PrivateKey
       modulus, rest = read_mpint(bytes, 0)
       public_exponent, rest = read_mpint(rest, 0)
+      # The embedded exponent is checked even though it must match the outer
+      # key below, so a bad value is named as such instead of surfacing as a
+      # generic mismatch.
+      check_rsa_exponent(public_exponent)
       private_exponent, rest = read_mpint(rest, 0)
       iqmp, rest = read_mpint(rest, 0)
       prime_p, rest = read_mpint(rest, 0)
