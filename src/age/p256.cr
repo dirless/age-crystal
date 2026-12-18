@@ -459,6 +459,9 @@ module Age
     # Return *b* when *bit* is 1, *a* when it is 0.
     private def self.point_select(a : Point, b : Point, bit : UInt8) : Point
       mask = 0_u64 &- bit.to_u64
+      slot = mask
+      Atomic::Ops.store(pointerof(slot), mask, :monotonic, true)
+      mask = Atomic::Ops.load(pointerof(slot), :monotonic, true)
       Point.new(fe_select(a.x, b.x, mask), fe_select(a.y, b.y, mask), fe_select(a.z, b.z, mask))
     end
 
