@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0
+## 0.9.0
 
 A full security review of the shard. Files written by earlier versions still
 decrypt; what changed is which malformed input and which calls are refused.

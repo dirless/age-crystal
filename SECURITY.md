@@ -21,10 +21,10 @@ Reports of the following kinds are especially welcome:
 
 ## Supported versions
 
-Fixes are made on the latest 1.x release only. Please update to the newest
+Fixes are made on the latest release only. Please update to the newest
 version before reporting, and say which version you tested. Releases before
-1.0.0 accept some malformed files and have resource-exhaustion problems that
-1.0.0 fixes (see `CHANGELOG.md`), so upgrade from them.
+0.9.0 accept some malformed files and have resource-exhaustion problems that
+0.9.0 fixes (see `CHANGELOG.md`), so upgrade from them.
 
 ## Scope
 

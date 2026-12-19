@@ -79,7 +79,7 @@ Two things to know about it: it inspects the working tree, not the staged snapsh
 | `spec/x25519_spec.cr`, `spec/chacha20poly1305_spec.cr`, `spec/sha256_spec.cr`, `spec/sha512_spec.cr`, `spec/bech32_spec.cr`, `spec/format_spec.cr`, `spec/stream_spec.cr` | Primitive conformance specs against published RFC, NIST, and BIP vectors. |
 | `spec/testkit_spec.cr` + `spec/testdata/age_testkit/` | All 147 C2SP age testkit files, verbatim (provenance in `spec/testdata/age_testkit.md`). |
 | `spec/wycheproof_spec.cr` + `spec/testdata/wycheproof.txt` | Flattened Project Wycheproof vectors (provenance in `spec/testdata/wycheproof.md`). |
-| `spec/hardening_spec.cr` | Regressions for the 1.0.0 security review: armor alphabet, single encodings, file key size, key-as-passphrase, header injection, error text, secret printing. |
+| `spec/hardening_spec.cr` | Regressions for the 0.9.0 security review: armor alphabet, single encodings, file key size, key-as-passphrase, header injection, error text, secret printing. |
 | `spec/interop_spec.cr` + `spec/testdata/` | Recorded vectors from Go `age` v1.2.1, recorded vectors written by this shard, multi-recipient and ssh-stanza files, plus a live `age`-CLI check that skips when the binary is absent. |
 | `spec/support/minitest_helper.cr` | Requires `minitest/autorun` and the shard. Lives under `spec/support/` because ameba's `Lint/SpecFilename` only ignores that directory. |
 
