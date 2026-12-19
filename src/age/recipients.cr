@@ -298,8 +298,7 @@ module Age
       raise Error.new("scrypt stanza must be the only stanza in the header") unless stanzas.size == 1
 
       raise Error.new("scrypt stanza must have two arguments") unless stanza.args.size == 2
-      log_n = stanza.args[1].to_i?
-      raise Error.new("invalid scrypt work factor") unless log_n && log_n >= 1
+      log_n = parse_work_factor(stanza.args[1])
       raise Error.new("scrypt work factor too large") if log_n > @max_log_n
 
       salt = Format.b64_decode(stanza.args[0])
@@ -317,6 +316,16 @@ module Age
       ensure
         Secure.zeroize(key)
       end
+    end
+
+    # The work factor is a decimal number with no sign and no leading zero
+    # (Go matches `^[1-9][0-9]*$`). `String#to_i?` alone would take "+18" and
+    # "018" for 18, giving one header several encodings.
+    private def parse_work_factor(text : String) : Int32
+      canonical = text.to_slice.all? { |byte| 0x30_u8 <= byte <= 0x39_u8 } && !text.starts_with?('0')
+      log_n = canonical ? text.to_i? : nil
+      raise Error.new("invalid scrypt work factor") unless log_n && log_n >= 1
+      log_n
     end
   end
 end

@@ -40,7 +40,6 @@ module Age
     def self.encrypt(file_key : Bytes, input : IO, output : IO) : Nil
       nonce = Random::Secure.random_bytes(NONCE_SIZE)
       stream_key = HKDF.sha256(file_key, nonce, "payload".to_slice, 32)
-      output.write(nonce)
 
       # One byte past a full chunk is what tells the chunk is not the last one.
       plain = Bytes.new(CHUNK_SIZE + 1)
@@ -50,6 +49,7 @@ module Age
       filled = 0
 
       begin
+        output.write(nonce)
         loop do
           filled += read_up_to(input, plain[filled, plain.size - filled])
           if filled > CHUNK_SIZE
@@ -107,6 +107,12 @@ module Age
 
           plain_size = size - ChaCha20Poly1305::TAG_SIZE
           raise Age::Error.new("Decryption failed: stream authentication error") if plain_size < 0
+          # The age spec allows an empty final chunk only when the whole payload
+          # is empty. Accepting one after a full chunk would give the same
+          # plaintext two valid encodings, so it is refused as Go refuses it.
+          if plain_size == 0 && counter > 0
+            raise Age::Error.new("Decryption failed: last chunk is empty")
+          end
 
           write_chunk_nonce(chunk_nonce, counter, last)
           begin

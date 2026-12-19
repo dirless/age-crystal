@@ -230,6 +230,12 @@ module Age
     raise Error.new(identity.no_match_message) unless file_key
 
     begin
+      # Every age file key is 16 bytes. Most stanza types fix that through the
+      # body size, but an ssh stanza body (or a caller's own Identity) can carry
+      # any length, down to an empty key, so it is checked once for all of them.
+      unless file_key.size == FILE_KEY_SIZE
+        raise Error.new("Invalid file key size: expected #{FILE_KEY_SIZE} bytes, got #{file_key.size}")
+      end
       verify_header_mac(file_key, header_for_mac, mac)
       Stream.decrypt(file_key, input, output)
     ensure
