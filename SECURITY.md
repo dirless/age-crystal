@@ -21,8 +21,10 @@ Reports of the following kinds are especially welcome:
 
 ## Supported versions
 
-Fixes are made on the latest release only. Please update to the newest
-version before reporting, and say which version you tested.
+Fixes are made on the latest 1.x release only. Please update to the newest
+version before reporting, and say which version you tested. Releases before
+1.0.0 accept some malformed files and have resource-exhaustion problems that
+1.0.0 fixes (see `CHANGELOG.md`), so upgrade from them.
 
 ## Scope
 
@@ -31,3 +33,10 @@ hand-written primitives and no OpenSSL or other C libraries. It has not had an
 independent security audit. Memory wiping (`Age::Secure.zeroize`) is best
 effort, and callers who need hardened handling of long-lived secrets should
 account for that.
+
+Not considered vulnerabilities, because the format or the platform sets the
+limit: no sender authentication, a plaintext prefix written before a corrupted
+later chunk is found when streaming, scrypt cost up to the configured
+`max_log_n`, plugin binaries that hang or misbehave (they run with the caller's
+privileges), and secrets readable by someone who can already read the process's
+memory.
