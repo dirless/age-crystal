@@ -24,6 +24,6 @@ jobs:
       - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
         with:
           crystal: latest
-      - run: shards install
+      - run: shards install --frozen
       - name: 1,000,000-test accumulated hash
         run: AGE_MLKEM_MILLION=1 crystal spec --release spec/mlkem_cctv_spec.cr
