@@ -1,6 +1,6 @@
 require "./support/minitest_helper"
 
-# Regressions for the 1.0.0 security review. Each group is one way a hostile
+# Regressions for the 0.9.0 security review. Each group is one way a hostile
 # file, key, plugin or an easy calling mistake got further than it should have.
 
 # An identity that claims a fixed file key, standing in for any Identity whose
