@@ -112,6 +112,11 @@ module Age
     def initialize(identity : String)
       hrp, bytes = Bech32.decode(identity, nil)
       raise Error.new("Invalid identity key HRP: #{hrp}") unless hrp == MLKEM768X25519_IDENTITY_HRP
+      # Identities are upper case on the wire, and Go refuses the lower-case
+      # form that Bech32 itself would allow.
+      unless identity.starts_with?(SecretKey::PQ_SECRET_KEY_PREFIX)
+        raise Error.new("Invalid identity key format: must start with '#{SecretKey::PQ_SECRET_KEY_PREFIX}'")
+      end
       unless bytes.size == MLKEM768X25519_IDENTITY_SIZE
         raise Error.new("Invalid identity key length")
       end

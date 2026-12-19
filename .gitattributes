@@ -1,0 +1,2 @@
+# Byte-exact test vectors: several contain CR, CRLF or binary payloads.
+spec/testdata/age_testkit/* -text -diff

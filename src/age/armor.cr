@@ -213,6 +213,7 @@ module Age
       @input_pos : Int32
       @input_len : Int32
       @eof : Bool
+      @failure : Age::Error?
 
       @piece_start : Int32
       @piece_terminated : Bool
@@ -227,6 +228,7 @@ module Age
         @input_pos = 0
         @input_len = 0
         @eof = false
+        @failure = nil
         @piece_start = 0
         @piece_terminated = false
         expect_begin_marker
@@ -289,8 +291,22 @@ module Age
         end
       end
 
-      # Fills @pending with the next run of body bytes.
-      private def next_pending
+      # Fills @pending with the next run of body bytes. A failure is sticky, as
+      # in Go: a caller that rescues and reads again gets the same error, never
+      # the lines after the bad one.
+      private def next_pending : Nil
+        if failure = @failure
+          raise failure
+        end
+        begin
+          fill_pending
+        rescue ex : Age::Error
+          @failure = ex
+          raise ex
+        end
+      end
+
+      private def fill_pending : Nil
         if tail = @tail
           @tail = nil
           @pending = tail
@@ -372,9 +388,24 @@ module Age
       # A canonical body line is exactly 64 base64 characters with its newline
       # still in the buffer. Anything else (a short final line, CRLF, padding)
       # takes the per-line path.
+      #
+      # All 64 columns are checked against the standard alphabet, because the
+      # stdlib decoder the run goes to is lenient: it also takes the URL-safe
+      # '-' and '_', and skips a CR between groups, all of which Go rejects.
+      # The check accumulates instead of exiting early so it vectorises.
       private def canonical_line?(line : Bytes) : Bool
-        @piece_terminated && line.size == LINE_WIDTH &&
-          base64_char?(line[0]) && base64_char?(line[LINE_WIDTH - 1])
+        return false unless @piece_terminated && line.size == LINE_WIDTH
+
+        # Counted in UInt8 lanes, and 64 columns cannot overflow one, so LLVM
+        # turns the loop into a few vector compares.
+        pointer = line.to_unsafe
+        valid = 0_u8
+        index = 0
+        while index < LINE_WIDTH
+          valid &+= base64_char?(pointer[index]).to_unsafe.to_u8!
+          index &+= 1
+        end
+        valid == LINE_WIDTH
       end
 
       # The END marker closes the body. Go's reader checks and consumes the
@@ -538,9 +569,12 @@ module Age
           byte == 0x0c_u8 || byte == 0x0d_u8
       end
 
+      # Wrapping subtraction turns each range test into one comparison, and `|`
+      # on Bool does not short-circuit, so there is no branch per byte.
+      @[AlwaysInline]
       private def base64_char?(byte : UInt8) : Bool
-        (byte >= 0x41_u8 && byte <= 0x5a_u8) || (byte >= 0x61_u8 && byte <= 0x7a_u8) ||
-          (byte >= 0x30_u8 && byte <= 0x39_u8) || byte == 0x2b_u8 || byte == 0x2f_u8
+        (((byte | 0x20_u8) &- 0x61_u8) < 26_u8) | ((byte &- 0x30_u8) < 10_u8) |
+          (byte == 0x2b_u8) | (byte == 0x2f_u8)
       end
 
       # Strict RFC 7468 base64 for one body line: a multiple of 4 columns with
