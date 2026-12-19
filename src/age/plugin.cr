@@ -675,15 +675,32 @@ module Age
       end
     end
 
-    # Text helpers shared by both state machines and by the SSH key parsers,
-    # which face the same attacker-supplied-string problem. Public within
-    # `Age::Plugin` so the SSH error paths can reuse `sanitize`; nothing in
+    # Text helpers shared by both state machines, the header parser and the SSH
+    # key parsers, which face the same attacker-supplied-string problem. Public
+    # within `Age::Plugin` so those error paths can reuse `fragment`; nothing in
     # the plugin protocol exposes it.
     module MessageText
+      # Cap on a fragment of a file or key quoted in an error message.
+      FRAGMENT_LIMIT = 64
+
+      # Cap on a plugin's own error or prompt text. A body can be a megabyte.
+      BODY_LIMIT = 2000
+
       # An `error` stanza body, made safe to interpolate even when the plugin
       # sent something that is not valid UTF-8.
       def self.body(message : Message) : String
-        sanitize(String.new(message.body))
+        fragment(String.new(message.body), BODY_LIMIT)
+      end
+
+      # `sanitize`, capped at *limit* characters, for untrusted text that ends
+      # up in an `Age::Error` message which a caller may log or print.
+      def self.fragment(text : String, limit : Int32 = FRAGMENT_LIMIT) : String
+        # A character is at most four bytes, so this cut keeps enough of them
+        # and spares sanitizing a whole megabyte.
+        cut = text.bytesize > limit * 4
+        clean = sanitize(cut ? String.new(text.to_slice[0, limit * 4]) : text)
+        return clean if !cut && clean.size <= limit
+        "#{clean[0, limit]}..."
       end
 
       # Mirrors Go's `term.Sanitize`: every control character (C0, DEL, C1)
