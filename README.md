@@ -22,6 +22,7 @@ Add to your `shard.yml`:
 dependencies:
   age-crystal:
     github: dirless/age-crystal
+    version: ~> 1.0
 ```
 
 Run `shards install`.
@@ -109,8 +110,14 @@ ciphertext = Age.encrypt("hello world", "passphrase", log_n: 14)
 An scrypt stanza must be the only stanza in a header, so mixing a passphrase
 recipient with other recipients raises `Age::Error`.
 
+A string that looks like an age, plugin or SSH key is refused as a passphrase, because
+it is nearly always a recipient that was not wrapped: `Age.encrypt(data, "age1...")`
+would otherwise produce a file that anyone who knows the public key can open. Pass
+`Age::PublicKey.new("age1...")` to encrypt to a key, or an `Age::ScryptRecipient` if you
+really mean the string as a passphrase. Empty passphrases are refused everywhere.
+
 `Age.decrypt(data, passphrase)` caps the stanza's work factor at
-`Scrypt::DEFAULT_MAX_LOG_N` (22), which bounds what a hostile file can demand:
+`Age::ScryptIdentity::DEFAULT_MAX_LOG_N` (22), which bounds what a hostile file can demand:
 at the cap one decryption costs about 11 seconds and 4 GiB of peak memory. With
 a tighter budget, wrap the passphrase in an `Age::ScryptIdentity` and lower the
 ceiling; a stanza asking for more is refused:
@@ -315,7 +322,22 @@ Bech32 checksum when they are used, raising `Age::Error` on any mismatch.
 
 `Age::StanzaRecipient` is an escape hatch for stanza types this shard cannot wrap
 itself, such as age plugins: the caller supplies the finished stanza and is responsible
-for having wrapped the file key in it.
+for having wrapped the file key in it. The type and arguments must be non-empty printable
+ASCII without spaces, as the format requires, or `Age.encrypt` raises `Age::Error`.
+
+## Files from untrusted sources
+
+- **age does not authenticate the sender.** Anyone who knows a public key can write a file
+  that decrypts with its private key. A successful decryption proves that the file was not
+  altered, not who wrote it. Sign the file if that matters.
+- **Passphrases cost what the file asks for.** Lower `max_log_n` (see
+  [Passphrases](#passphrases)) when decrypting files from strangers.
+- **The output has no size limit.** Payloads are not compressed, so plaintext is never
+  larger than the ciphertext; limit the size of the input you accept.
+- **Streamed output is only complete when `Age.decrypt` returns** (see
+  [Streaming](#streaming)).
+- Error messages may quote a short, sanitised piece of the file. They never contain
+  terminal control characters from it.
 
 ## Performance
 
@@ -367,6 +389,9 @@ because memory use does not follow the payload size.
   spilled to the stack, `String` bodies, or the runtime's own buffers. Constant-time behaviour
   is limited to `Age::ConstantTime.eq` and the branch-free primitives; there is no guarantee
   against a local attacker who observes memory or the scheduler.
+- The constant-time checks run under Valgrind on x86-64 with the latest Crystal release. Other
+  architectures and compiler versions are untested in that respect.
+- The shard has not had an independent security audit.
 
 ## Error handling
 
@@ -375,7 +400,8 @@ malformed header, or a strict armor violation. Two cases differ on purpose.
 The `IO` overloads propagate `IO::Error` from the underlying streams unchanged,
 and misuse at construction or wrap time raises `ArgumentError` instead (scrypt
 work factors outside 1..30, a wrong file-key size handed to a raw stanza wrap),
-because those are caller bugs rather than data failures.
+because those are caller bugs rather than data failures. An empty passphrase
+raises `Age::Error`, since it usually comes from user input.
 
 ## Testing
 
@@ -391,9 +417,15 @@ binary when it is on `PATH` and skips otherwise. Four slow checks (the RFC 7748
 default-work-factor passphrase fixture, and the 10,000-test ML-KEM-768 accumulated
 hash) run only with `AGE_SLOW_TESTS=1`.
 
+Two external suites run on every `crystal spec`: all 147 files of the
+[C2SP age testkit](https://github.com/C2SP/CCTV/tree/main/age), the hostile-file corpus the Go
+implementation is tested with, and 1,045 [Project Wycheproof](https://github.com/C2SP/wycheproof)
+vectors for X25519, ChaCha20-Poly1305, P-256, HKDF and RSA-OAEP.
+
 A randomized corpus in `spec/fuzz_spec.cr` feeds random and mutated ciphertexts to
-`Age.decrypt` and asserts that only `Age::Error` escapes; raise the iteration count
-with `AGE_FUZZ_ITERATIONS`.
+`Age.decrypt` and asserts that only `Age::Error` escapes, that accepted headers and armor
+have exactly one encoding, and that altered files never release altered plaintext; raise
+the iteration count with `AGE_FUZZ_ITERATIONS`.
 
 The checks that are too slow for every push live in `.github/workflows/nightly.yml`:
 the `AGE_SLOW_TESTS` vectors, a 20,000-input fuzz run, and an assertion that the
