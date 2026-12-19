@@ -45,11 +45,8 @@ module Age
     PRIVATE_KEY_END   = "-----END OPENSSH PRIVATE KEY-----"
     PRIVATE_KEY_MAGIC = "openssh-key-v1\0"
 
-    # Error messages can reach a terminal through a CLI, and every fragment
-    # interpolated into them comes from a key file, so fragments are scrubbed
-    # of terminal controls and invalid UTF-8 (the plugin MessageText.sanitize
-    # rule) and capped in length before they enter an Age::Error message.
-    FRAGMENT_LIMIT = 64
+    # Cap on a key-supplied fragment quoted in an error message.
+    FRAGMENT_LIMIT = Plugin::MessageText::FRAGMENT_LIMIT
 
     # Wraps file_key for an SSH public key, choosing the stanza type from it.
     # Accepts an authorized_keys line ("ssh-ed25519 AAAA... comment") as well
@@ -234,8 +231,7 @@ module Age
     # fragment is truncated, so a hostile key cannot smuggle terminal escape
     # sequences or megabytes of text into a printed error.
     def self.error_fragment(text : String) : String
-      clean = Plugin::MessageText.sanitize(text)
-      clean.size > FRAGMENT_LIMIT ? "#{clean[0, FRAGMENT_LIMIT]}..." : clean
+      Plugin::MessageText.fragment(text)
     end
 
     # Converts an ssh-ed25519 public key wire encoding to the X25519 public key

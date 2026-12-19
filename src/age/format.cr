@@ -82,11 +82,17 @@ module Age
     record Stanza, type : String, args : Array(String), body : Bytes
 
     # Serialises stanzas + MAC into the age header string (including the trailing newline).
+    # Raises Age::Error for a type or argument the parser would refuse: a space
+    # or newline in one would otherwise write extra arguments, or whole stanzas
+    # that no recipient produced and the mixing checks never saw.
     def self.write_header(stanzas : Array(Stanza), file_key : Bytes) : String
       io = IO::Memory.new
       io.puts MAGIC
 
       stanzas.each do |s|
+        unless valid_string?(s.type) && s.args.all? { |arg| valid_string?(arg) }
+          raise Age::Error.new("Invalid stanza: the type and every argument must be non-empty printable ASCII without spaces")
+        end
         io.puts "-> #{([s.type] + s.args).join(' ')}"
         write_b64_body(io, s.body)
       end
@@ -120,7 +126,7 @@ module Age
 
       lines = header.lines(chomp: true)
       raise Age::Error.new("Invalid age header: missing magic line") if lines.empty?
-      raise Age::Error.new("Invalid age header: wrong magic '#{lines[0]}'") if lines[0] != MAGIC
+      raise Age::Error.new("Invalid age header: wrong magic '#{error_fragment(lines[0])}'") if lines[0] != MAGIC
 
       stanzas = [] of Stanza
       i = 1
@@ -150,7 +156,7 @@ module Age
     # Parses the stanza opening at lines[i]; returns it and the next line index.
     private def self.parse_stanza(lines : Array(String), i : Int32) : {Stanza, Int32}
       line = lines[i]
-      raise Age::Error.new("Expected stanza line starting with '-> ', got: #{line[0, 4]}") unless line.starts_with?("-> ")
+      raise Age::Error.new("Expected stanza line starting with '-> ', got: #{error_fragment(line[0, 4])}") unless line.starts_with?("-> ")
       # splitArgs: type and args are all non-empty strings of bytes 33..126
       # separated by single spaces, and a stanza needs at least a type.
       parts = line.byte_slice(3).split(' ')
@@ -190,6 +196,13 @@ module Age
     private def self.valid_string?(s : String) : Bool
       return false if s.empty?
       s.to_slice.all? { |c| c >= 33_u8 && c <= 126_u8 }
+    end
+
+    # Header text comes straight from a possibly hostile file, and an error
+    # message may be printed to a terminal, so quoted pieces are scrubbed of
+    # control characters and capped.
+    private def self.error_fragment(text : String) : String
+      Plugin::MessageText.fragment(text)
     end
 
     private def self.reject_cr(header : String) : Nil

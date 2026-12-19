@@ -129,3 +129,106 @@ describe "file key size" do
     end
   end
 end
+
+# Emits whatever stanzas it is given, like a third-party Recipient would.
+private class CustomRecipient < Age::Recipient
+  def initialize(@stanzas : Array(Age::Format::Stanza))
+  end
+
+  def wrap(file_key : Bytes) : Age::Format::Stanza
+    @stanzas.first
+  end
+
+  def wrap_all(file_key : Bytes) : Array(Age::Format::Stanza)
+    @stanzas
+  end
+end
+
+describe "keys passed as passphrases" do
+  it "refuses a string that is an age or SSH key" do
+    keypair = Age.keygen
+    ed25519 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeFakeFakeFakeFakeFakeFakeFakeFakeFakeFake me@host"
+    [
+      keypair.public_key.value,
+      keypair.public_key.value[0, 50],
+      "  #{keypair.public_key.value}\n",
+      "age1yubikey1q#{"a" * 50}",
+      Age.keygen_pq.public_key.value,
+      keypair.secret_key.value,
+      "# created: today\n# public key: #{keypair.public_key}\n#{keypair.secret_key.value}\n",
+      "AGE-PLUGIN-YUBIKEY-1QQQQ",
+      ed25519,
+      "ssh-rsa AAAAB3NzaC1yc2E",
+      "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNz",
+    ].each do |key|
+      message = assert_age_error(/looks like an age or SSH key/) { Age.encrypt("data", key, log_n: 1) }
+      refute message.includes?(key.strip)
+      assert_age_error(/looks like an age or SSH key/) do
+        Age.encrypt(IO::Memory.new("data"), IO::Memory.new, key, log_n: 1)
+      end
+    end
+  end
+
+  it "still accepts ordinary passphrases, including ones that start like a key" do
+    ["age1", "age1234-my-password", "age1 is a file format that I like a great deal", "ssh-rsa is old",
+     "correct horse battery staple", "age-old secrets", String.new(Bytes[0xff, 0xfe, 0x20, 0x41])].each do |passphrase|
+      assert_equal "data", Age.decrypt_string(Age.encrypt("data", passphrase, log_n: 1), passphrase)
+    end
+  end
+
+  it "lets an explicit ScryptRecipient use any non-empty string" do
+    key = Age.keygen.public_key.value
+    assert_equal "data", Age.decrypt_string(Age.encrypt("data", Age::ScryptRecipient.new(key, 1)), key)
+  end
+
+  it "refuses an empty passphrase in both directions" do
+    sealed = Age.encrypt("data", "x", log_n: 1)
+    assert_age_error(/can't be empty/) { Age.encrypt("data", "", log_n: 1) }
+    assert_age_error(/can't be empty/) { Age::ScryptRecipient.new("") }
+    assert_age_error(/can't be empty/) { Age.decrypt(sealed, "") }
+  end
+end
+
+describe "header injection" do
+  it "refuses stanza types and arguments the parser would not read back" do
+    body = Bytes.new(32)
+    ["", "a b", "a\nb", "a\n\n-> scrypt AAAAAAAAAAAAAAAAAAAAAA 1", "a\r", "\u00e9", "\0", "\e[2J"].each do |text|
+      output = IO::Memory.new
+      assert_age_error(/Invalid stanza/) do
+        Age.encrypt(IO::Memory.new("x"), output, Age::StanzaRecipient.new("type", [text], body))
+      end
+      assert_age_error(/Invalid stanza/) do
+        Age.encrypt(IO::Memory.new("x"), output, Age::StanzaRecipient.new(text, [] of String, body))
+      end
+      assert_equal 0, output.size
+    end
+  end
+
+  it "refuses a recipient that produces no stanza" do
+    recipients = [Age::X25519Recipient.new(Age.keygen.public_key), CustomRecipient.new([] of Age::Format::Stanza)]
+    assert_age_error(/produced no recipient stanza/) { Age.encrypt("x", recipients) }
+  end
+end
+
+describe "error text from hostile input" do
+  it "carries no control characters and stays short" do
+    keypair = Age.keygen
+    [
+      "\e]52;c;ZXZpbA==\a\n--- x\n",
+      "age-encryption.org/v1\n\e[2J\n--- x\n",
+      "#{"A" * 900_000}\n--- x\n",
+      "#{"\u{1F600}" * 200_000}\n--- x\n",
+    ].each do |file|
+      message = assert_age_error(/./) { Age.decrypt(file.to_slice, keypair) }
+      assert message.bytesize < 500
+      refute message.each_char.any? { |char| char.ord < 0x20 || char.ord.in?(0x7f..0x9f) }
+    end
+  end
+
+  it "caps a fragment in characters and marks the cut" do
+    assert_equal "abc", Age::Plugin::MessageText.fragment("abc", 3)
+    assert_equal "abc...", Age::Plugin::MessageText.fragment("abcd", 3)
+    assert_equal "\u{1F600}" * 3 + "...", Age::Plugin::MessageText.fragment("\u{1F600}" * 100, 3)
+    assert_equal "\uFFFD[2J", Age::Plugin::MessageText.fragment("\e[2J")
+  end
+end

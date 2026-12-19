@@ -123,13 +123,18 @@ module Age
 
   # Encrypts with a passphrase (scrypt stanza). The work factor is the base-two
   # logarithm of scrypt's N; 18 matches the age CLI default.
+  #
+  # A string that looks like an age or SSH key is refused: it is far more likely
+  # a recipient that was not wrapped in `PublicKey` or `SSH::Recipient`, and
+  # using a public key as the passphrase would let anyone who knows it decrypt.
+  # Pass a `ScryptRecipient` to use such a string as a passphrase on purpose.
   def self.encrypt(
     data : Bytes,
     passphrase : String,
     armor : Bool = false,
     log_n : Int32 = Scrypt::DEFAULT_LOG_N,
   ) : Bytes
-    encrypt(data, [ScryptRecipient.new(passphrase, log_n)], armor: armor)
+    encrypt(data, [passphrase_recipient(passphrase, log_n)], armor: armor)
   end
 
   def self.encrypt(
@@ -161,7 +166,7 @@ module Age
     armor : Bool = false,
     log_n : Int32 = Scrypt::DEFAULT_LOG_N,
   ) : Nil
-    encrypt(input, output, [ScryptRecipient.new(passphrase, log_n)], armor: armor)
+    encrypt(input, output, [passphrase_recipient(passphrase, log_n)], armor: armor)
   end
 
   # Streams an age file to several recipients. With armor: true the whole file,
@@ -243,6 +248,32 @@ module Age
     end
   end
 
+  private def self.passphrase_recipient(passphrase : String, log_n : Int32) : ScryptRecipient
+    if key_like?(passphrase)
+      raise Error.new(
+        "This passphrase looks like an age or SSH key. To encrypt to a key, pass an Age::PublicKey " \
+        "or an Age::Recipient; to really use it as a passphrase, pass an Age::ScryptRecipient")
+    end
+    ScryptRecipient.new(passphrase, log_n)
+  end
+
+  # Shortest "age1..." string taken for a key. A native recipient is 62
+  # characters; the margin still catches a truncated paste, and no plausible
+  # passphrase starts with "age1" and runs this long without a space.
+  private KEY_LIKE_SIZE = 40
+
+  # Whether *text* is, or contains, an age or SSH key. Typos count: a key with a
+  # bad checksum is still not a passphrase. Compares bytes, because a passphrase
+  # need not be valid UTF-8.
+  private def self.key_like?(text : String) : Bool
+    return true if text.includes?("AGE-SECRET-KEY-") || text.includes?("AGE-PLUGIN-")
+    return true if text.includes?("-----BEGIN OPENSSH PRIVATE KEY-----")
+    stripped = text.strip
+    return true if stripped.starts_with?("ssh-ed25519 AAAA") || stripped.starts_with?("ssh-rsa AAAA")
+    stripped.starts_with?("age1") && stripped.bytesize >= KEY_LIKE_SIZE &&
+      stripped.to_slice.all? { |byte| 0x21_u8 <= byte <= 0x7e_u8 }
+  end
+
   # Picks the recipient type from the key's HRP: age1pq1... is post-quantum,
   # everything else is X25519 (and validated as such).
   private def self.recipient_for(key : PublicKey) : Recipient
@@ -283,6 +314,8 @@ module Age
       postquantum_count = 0
       list.each do |recipient|
         produced = recipient.wrap_all(file_key)
+        # Writing the file anyway would lock this recipient out of it silently.
+        raise Error.new("#{recipient.class} produced no recipient stanza") if produced.empty?
         produced.each do |stanza|
           postquantum_count += 1 if postquantum_stanza?(stanza, recipient.postquantum?)
         end
