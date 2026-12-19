@@ -20,7 +20,7 @@ jobs:
       - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
         with:
           crystal: latest
-      - run: shards install
+      - run: shards install --frozen
       - run: crystal tool format --check
       - run: crystal run lib/ameba/bin/ameba.cr
       - name: Type check with warnings as errors
@@ -41,7 +41,7 @@ jobs:
       - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
         with:
           crystal: ${{ matrix.crystal }}
-      - run: shards install
+      - run: shards install --frozen
       - run: crystal spec
 
   # Constant-time check, ctgrind style: secret inputs are marked undefined to
@@ -104,7 +104,7 @@ jobs:
           age --version
           age-keygen -pq | grep -q AGE-SECRET-KEY-PQ-1
           command -v ssh-keygen
-      - run: shards install
+      - run: shards install --frozen
       - name: Live CLI interop specs
         env:
           AGE_REQUIRE_CLI: "1"

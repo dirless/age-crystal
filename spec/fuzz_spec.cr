@@ -467,4 +467,74 @@ describe "Age.decrypt hostile input" do
       end
     end
   end
+
+  # Beyond "only Age::Error escapes": whatever the parsers accept must be the one
+  # encoding the writers produce. A lenient parser shows up here as a file with
+  # two valid forms, which is how most of the differences from Go were found.
+  it "accepts only headers that re-serialise to the same bytes" do
+    rng = Random.new(FUZZ_SEED ^ 0x63616e6f6e_u64)
+    file_key = Bytes.new(Age::FILE_KEY_SIZE, 3_u8)
+    stanzas = [
+      Age::Format::Stanza.new("X25519", [Age::Format.b64_encode(Bytes.new(32, 5_u8))], Bytes.new(32, 6_u8)),
+      Age::Format::Stanza.new("grease", ["a", "b!~"], Bytes.new(48, 7_u8)),
+      Age::Format::Stanza.new("x", [] of String, Bytes.new(100, 8_u8)),
+    ]
+    base = Age::Format.write_header(stanzas, file_key).to_slice
+    accepted = 0
+    FUZZ_ITERATIONS.times do |iteration|
+      input = fuzz_mutate(rng, base)
+      text = String.new(input)
+      fuzz_guard("header canonicality", iteration, fuzz_hex(input)) do
+        parsed, _, _ = Age::Format.parse_header(text)
+        accepted += 1
+        # Everything but the MAC value itself, which depends on the file key.
+        rebuilt = Age::Format.write_header(parsed, file_key)
+        unless rebuilt.rpartition("--- ")[0] == text.rpartition("--- ")[0]
+          raise RuntimeError.new("accepted a second encoding of a header")
+        end
+      end
+    end
+    assert accepted > 0
+  end
+
+  it "accepts only armor that re-encodes to the same text" do
+    rng = Random.new(FUZZ_SEED ^ 0x61726d6f72_u64)
+    base = Age::Armor.encode(Bytes.new(5_000) { |i| (i * 89 + 11).to_u8! })
+    accepted = 0
+    FUZZ_ITERATIONS.times do |iteration|
+      input = fuzz_mutate(rng, base)
+      # Swap in bytes a lenient base64 decoder tends to let through.
+      if rng.rand(2) == 0 && input.size > 100
+        input = input.dup
+        input[rng.rand(input.size)] = "-_=\r\n \t".to_slice.sample(rng)
+      end
+      fuzz_guard("armor canonicality", iteration, fuzz_hex(input)) do
+        decoded = Age::Armor::Reader.new(IO::Memory.new(input)).getb_to_end
+        accepted += 1
+        # CRLF line ends and surrounding whitespace are the allowed variation.
+        normalised = String.new(input).gsub("\r\n", "\n").strip + "\n"
+        unless normalised == String.new(Age::Armor.encode(decoded))
+          raise RuntimeError.new("accepted a second encoding of armored data")
+        end
+      end
+    end
+    assert accepted > 0
+  end
+
+  it "never releases altered plaintext" do
+    rng = Random.new(FUZZ_SEED ^ 0x7374726561_u64)
+    keypair = fuzz_keypair(0x73_u64)
+    plaintext = Bytes.new(70_000) { |i| (i * 17).to_u8! }
+    sealed = Age.encrypt(plaintext, keypair.public_key)
+    {FUZZ_ITERATIONS // 10, 1}.max.times do |iteration|
+      input = fuzz_mutate(rng, sealed)
+      output = IO::Memory.new
+      fuzz_guard("released plaintext", iteration, fuzz_hex(input)) do
+        Age.decrypt(IO::Memory.new(input), output, keypair)
+        raise RuntimeError.new("accepted an altered file") unless input == sealed
+      end
+      released = output.to_slice
+      assert released == plaintext[0, released.size], "iteration #{iteration} released altered plaintext"
+    end
+  end
 end

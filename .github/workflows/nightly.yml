@@ -29,7 +29,7 @@ jobs:
       - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
         with:
           crystal: latest
-      - run: shards install
+      - run: shards install --frozen
       - name: RFC 7748 1,000,000-iteration vector and the logN 18 fixture
         run: AGE_SLOW_TESTS=1 crystal spec --release
 
@@ -41,7 +41,7 @@ jobs:
       - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
         with:
           crystal: latest
-      - run: shards install
+      - run: shards install --frozen
       - name: Longer random decrypt corpus
         # The default run in ci.yml already fuzzes 400 inputs; this is the
         # long form, still reproducible because fuzz_spec.cr seeds its PRNG.
@@ -54,7 +54,7 @@ jobs:
       - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
         with:
           crystal: latest
-      - run: shards install
+      - run: shards install --frozen
       - name: Zeroization compiles to a volatile store
         # The wipe is only enforceable because it lowers to LLVM's volatile
         # memset. Prove it on the optimized IR, where a plain store loop would
@@ -82,6 +82,9 @@ jobs:
       - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
         with:
           crystal: latest
-      - run: shards install
+      - run: shards install --frozen
       - run: crystal build --release -o /tmp/age-bench bench/bench.cr
-      - run: AGE_BENCH_MAX_US="${{ vars.AGE_BENCH_MAX_US }}" /tmp/age-bench
+      - run: /tmp/age-bench
+        env:
+          # Through the environment, never pasted into the script text.
+          AGE_BENCH_MAX_US: ${{ vars.AGE_BENCH_MAX_US }}
