@@ -737,6 +737,29 @@ describe Age::SSH do
       end
     end
 
+    it "stops after a bounded number of matching stanzas that do not decrypt" do
+      skip_cli "ssh-keygen not installed" unless Process.find_executable("ssh-keygen")
+
+      with_ssh_keygen("rsa", 2048, "") do |path|
+        identity = Age::SSH::Identity.new(File.read(path))
+        recipient = Age::SSH::Recipient.new(File.read("#{path}.pub"))
+        file_key = Random::Secure.random_bytes(Age::FILE_KEY_SIZE)
+        real = recipient.wrap(file_key)
+        garbage = Age::Format::Stanza.new("ssh-rsa", real.args, Random::Secure.random_bytes(256))
+        other = Age::Format::Stanza.new("ssh-rsa", ["AAAAAA"], Random::Secure.random_bytes(256))
+        limit = Age::SSH::RSA_MAX_ATTEMPTS
+
+        # Another key's stanzas cost nothing and do not count.
+        few = Array.new(limit - 1, garbage) + Array.new(100, other) + [real]
+        assert_equal file_key, identity.unwrap(few)
+
+        started = Time.instant
+        error = assert_raises(Age::Error) { identity.unwrap(Array.new(1000, garbage)) }
+        assert_match(/Too many ssh-rsa stanzas/, error.message.to_s)
+        assert started.elapsed < 5.seconds
+      end
+    end
+
     it "skips ssh-rsa stanzas with a malformed tag and finds the real one" do
       skip_cli "ssh-keygen not installed" unless Process.find_executable("ssh-keygen")
 

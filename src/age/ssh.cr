@@ -39,6 +39,12 @@ module Age
     # rejects an exponent wider than 24 bits ("exponent too large") next to
     # the RFC 4253 section 6.6 rule that e must be odd and at least 3.
     RSA_MAX_EXPONENT_BYTES = 3
+    # How many ssh-rsa stanzas carrying this key's tag may fail before the file
+    # is refused. The tag is computed from the public key, so anyone can fill a
+    # 1 MiB header with a thousand matching stanzas, and each one costs a private
+    # key operation: over a minute of CPU with a 4096-bit key. Two honest keys
+    # share a tag once in 2^32, so no real file comes near this.
+    RSA_MAX_ATTEMPTS = 8
 
     # OpenSSH private key armor and container markers.
     PRIVATE_KEY_BEGIN = "-----BEGIN OPENSSH PRIVATE KEY-----"
@@ -600,12 +606,15 @@ module Age
       # still match. A wrong argument count stays a hard error; a malformed tag
       # just does not match.
       private def unwrap_rsa(stanzas : Array(Format::Stanza)) : Bytes?
+        attempts = 0
         stanzas.each do |stanza|
           next unless stanza.type == RSA_TYPE
 
           raise Error.new("ssh-rsa stanza must have exactly one argument") unless stanza.args.size == 1
           next unless tag_matches?(stanza.args[0])
 
+          attempts += 1
+          raise Error.new("Too many ssh-rsa stanzas match this key but do not decrypt") if attempts > RSA_MAX_ATTEMPTS
           begin
             return RSA.oaep_decrypt(@rsa_modulus, @rsa_private_exponent, stanza.body, RSA_INFO, @rsa_crt)
           rescue Error

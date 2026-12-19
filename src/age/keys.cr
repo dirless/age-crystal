@@ -34,6 +34,12 @@ module Age
         unless post_quantum? || @value.starts_with?(SECRET_KEY_PREFIX)
     end
 
+    # Compares without an early exit, so the time taken does not tell how much
+    # of a guessed key was right.
+    def ==(other : SecretKey) : Bool
+      ConstantTime.eq(@value.to_slice, other.value.to_slice)
+    end
+
     # True for an AGE-SECRET-KEY-PQ-1... identity.
     def post_quantum? : Bool
       @value.starts_with?(PQ_SECRET_KEY_PREFIX)

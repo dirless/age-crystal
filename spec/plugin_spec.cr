@@ -571,6 +571,39 @@ describe Age::Plugin do
       end
     end
 
+    it "does not wait for a child process that keeps the plugin's stderr open" do
+      skip "sh is not installed" unless SH
+      with_stub_dir do |dir|
+        body = Random::Secure.random_bytes(32)
+        good, _ = write_stub(dir, "lingering", reply(stanza("age1plugin1xyz", ["v1"], body)),
+          stderr_first: "sleep 8 >/dev/null <&- &")
+        bad, _ = write_stub(dir, "lingering-error",
+          reply(Age::Plugin::Message.new("error", ["internal"], "boom".to_slice)),
+          stderr_first: "sleep 8 >/dev/null <&- &")
+
+        started = Time.instant
+        stanza = within_timeout { Age::Plugin::Recipient.new([good], "age1plugin1xyz").wrap(FILE_KEY) }
+        assert_equal body, stanza.body
+        error = assert_raises(Age::Error) do
+          within_timeout { Age::Plugin::Recipient.new([bad], "age1plugin1xyz").wrap(FILE_KEY) }
+        end
+        assert_match(/boom/, error.message.to_s)
+        assert started.elapsed < 6.seconds, "took #{started.elapsed}"
+      end
+    end
+
+    it "caps the plugin's error message" do
+      skip "sh is not installed" unless SH
+      with_stub_dir do |dir|
+        script, _ = write_stub(dir, "verbose-error",
+          reply(Age::Plugin::Message.new("error", ["internal"], ("x" * 500_000).to_slice)))
+        error = assert_raises(Age::Error) do
+          within_timeout { Age::Plugin::Recipient.new([script], "age1plugin1xyz").wrap(FILE_KEY) }
+        end
+        assert error.message.to_s.bytesize < 5_000
+      end
+    end
+
     it "raises when the plugin binary does not exist" do
       recipient = Age::Plugin::Recipient.new(["/nonexistent/age-plugin-nope"], "age1plugin1test")
       assert_raises(Age::Error) { recipient.wrap(FILE_KEY) }

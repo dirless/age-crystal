@@ -78,12 +78,17 @@ module Age
       @block : StaticArray(UInt8, BLOCK_SIZE)
       @block_len : Int32
       @total_bytes : UInt64
+      # Message schedule scratch. It starts as a copy of the block being hashed
+      # (an HMAC key pad, a key seed), so it lives here, where `#wipe` reaches
+      # it, and not on the stack.
+      @schedule : StaticArray(UInt64, 80)
 
       def initialize
         @state = H_INIT
         @block = uninitialized StaticArray(UInt8, BLOCK_SIZE)
         @block_len = 0
         @total_bytes = 0_u64
+        @schedule = uninitialized StaticArray(UInt64, 80)
       end
 
       # Return the context to its freshly constructed state.
@@ -100,6 +105,7 @@ module Age
       def wipe : Nil
         Secure.zeroize(@state.to_slice)
         Secure.zeroize(@block.to_slice)
+        Secure.zeroize(@schedule.to_slice)
         @block_len = 0
         @total_bytes = 0_u64
       end
@@ -179,6 +185,8 @@ module Age
 
         compress(tail.to_slice)
         compress(tail.to_slice + BLOCK_SIZE) if tail_len == PAD_SIZE
+        # The tail holds the end of the message, which can be a whole short key.
+        Secure.zeroize(tail.to_slice)
 
         8.times do |i|
           word = @state[i]
@@ -196,14 +204,13 @@ module Age
 
       # Compress one 128-byte block into the running state.
       #
-      # Allocation free: the message schedule is a stack StaticArray and the
+      # Allocation free: the message schedule is a fixed array in the context and the
       # working variables are plain locals, so nothing is heap allocated and no
       # UInt64 arithmetic goes through a bounds-checked Array.
       private def compress(block : Bytes) : Nil
         # Every one of the 80 schedule words is written before it is read, so
         # the buffer does not need to be zeroed first.
-        schedule = uninitialized StaticArray(UInt64, 80)
-        w = schedule.to_unsafe
+        w = @schedule.to_unsafe
 
         # The first 16 schedule words are the block read as big-endian 64-bit
         # integers; the remaining 64 are derived from them. Each word is eight
