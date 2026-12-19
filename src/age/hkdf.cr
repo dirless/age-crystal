@@ -9,8 +9,9 @@ module Age
     MAX_EXPAND_BLOCKS = 255
 
     # HashLen zero bytes, the RFC 5869 section 2.2 stand-in for an absent salt.
-    # Shared by every call and never written to.
-    ZERO_SALT = Bytes.new(Age::SHA256::DIGEST_SIZE)
+    # Shared by every call, so it is read-only: one stray write would change
+    # every later key derivation in the process.
+    ZERO_SALT = Bytes.new(Age::SHA256::DIGEST_SIZE, read_only: true)
 
     # T(i-1) || info || counter fits this stack buffer whenever info is at most
     # HashLen bytes long.

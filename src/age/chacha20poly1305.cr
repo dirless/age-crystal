@@ -137,6 +137,7 @@ module Age
           # block is the same 130-bit value as the RFC's 17-byte block.
           blk.to_unsafe[@buffered_bytes] = 0x01_u8
           absorb_tail_block(blk.to_unsafe)
+          Secure.zeroize(blk.to_slice)
           @buffered_bytes = 0
         end
 
@@ -361,10 +362,10 @@ module Age
       state = state_words(key, nonce)
 
       block0 = uninitialized UInt8[BLOCK_SIZE]
+      expected = uninitialized UInt8[TAG_SIZE]
       begin
         chacha20_block(state, 0_u32, block0.to_unsafe)
 
-        expected = uninitialized UInt8[TAG_SIZE]
         aead_tag(block0.to_unsafe, sealed, ct_len, expected.to_unsafe)
         tag = Slice.new(sealed.to_unsafe + ct_len, TAG_SIZE)
         unless Age::ConstantTime.eq(Slice.new(expected.to_unsafe, TAG_SIZE), tag)
@@ -373,6 +374,8 @@ module Age
 
         chacha20_xor(state, 1_u32, sealed, 0, dst, 0, ct_len)
       ensure
+        # On a mismatch, expected is a valid tag for the forged ciphertext.
+        Secure.zeroize(expected.to_slice)
         Secure.zeroize(block0.to_slice)
         Secure.zeroize(state.to_slice)
       end
@@ -526,6 +529,8 @@ module Age
           k &+= 1
         end
       end
+      # The last keystream block, which with the ciphertext gives the plaintext.
+      Secure.zeroize(ks.to_slice)
     end
 
     # ==================== Helpers ====================

@@ -232,3 +232,42 @@ describe "error text from hostile input" do
     assert_equal "\uFFFD[2J", Age::Plugin::MessageText.fragment("\e[2J")
   end
 end
+
+describe "secrets at rest" do
+  private SECRET_BYTE = 0xa7_u8
+
+  it "refuses to use an HPKE context after wiping it" do
+    context = Age::HPKE.key_schedule(Age::HPKE::P256Suite.suite_id, Bytes.new(32, 5_u8), "info".to_slice)
+    sealed = context.seal(Bytes.empty, "data".to_slice)
+    assert_equal 20, sealed.size
+    context.wipe
+    context.wipe
+    assert_age_error(/wiped/) { context.seal(Bytes.empty, "data".to_slice) }
+    assert_age_error(/wiped/) { context.open(Bytes.empty, sealed) }
+    assert_age_error(/wiped/) { context.export("x".to_slice, 32) }
+  end
+
+  it "hides secrets when a context or key parameter is printed" do
+    secret = Bytes.new(32, SECRET_BYTE)
+    context = Age::HPKE::Context.new(Age::HPKE::P256Suite.suite_id, secret, Bytes.new(12, SECRET_BYTE), secret)
+    crt = Age::RSA::CrtParameters.new(secret, secret, secret)
+    {context, crt}.each do |value|
+      {value.inspect, value.to_s, "#{value}", value.pretty_inspect}.each do |text|
+        assert text.includes?("secret hidden")
+        refute text.includes?(SECRET_BYTE.to_s)
+      end
+    end
+  end
+
+  it "does not let a caller change the shared HKDF salt" do
+    assert Age::HKDF::ZERO_SALT.read_only?
+  end
+
+  it "compares secret keys by value" do
+    one = Age.keygen.secret_key
+    assert one == Age::SecretKey.new(one.value)
+    refute one == Age.keygen.secret_key
+    refute one == Age.keygen_pq.secret_key
+    assert_equal one.hash, Age::SecretKey.new(one.value).hash
+  end
+end

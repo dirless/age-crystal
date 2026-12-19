@@ -41,6 +41,15 @@ module Age
 
       def initialize(@p : Bytes, @q : Bytes, @iqmp : Bytes)
       end
+
+      # The default inspect would print the primes.
+      def inspect(io : IO) : Nil
+        io << "#<" << self.class.name << " (secret hidden)>"
+      end
+
+      def to_s(io : IO) : Nil
+        inspect(io)
+      end
     end
 
     # RSAES-OAEP encryption, RFC 8017 section 7.1.1, with SHA-256.

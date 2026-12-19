@@ -79,6 +79,10 @@ module Age
     STDERR_LIMIT = 1 << 12
     STDERR_TAIL  = 2000
 
+    # How often to check whether a plugin has exited while its stderr is still
+    # open, and so how long a leftover child process can delay the result.
+    STDERR_GRACE = 250.milliseconds
+
     # One decoded protocol message.
     record Message, type : String, args : Array(String) = [] of String, body : Bytes = Bytes.empty
 
@@ -384,7 +388,9 @@ module Age
           raise Error.new("couldn't start plugin #{command.inspect}: #{ex.message}")
         end
 
-        @stderr = Channel(String).new
+        # Buffered, so the drain fiber can always finish even when nobody waits
+        # for its text any more.
+        @stderr = Channel(String).new(1)
         @closed = false
         # A plugin that logs to stderr must not block on a full pipe while the
         # client is waiting on stdout, so stderr is drained concurrently.
@@ -398,7 +404,7 @@ module Age
         return if @closed
         @closed = true
         @connection.close_input
-        stderr = @stderr.receive
+        stderr = collect_stderr
         status = @process.wait
         return if status.success?
 
@@ -418,9 +424,36 @@ module Age
         rescue
           # The plugin is already gone; wait below still reaps it.
         end
-        stderr = @stderr.receive
+        stderr = collect_stderr
         status = @process.wait
         Error.new("#{message}#{exit_detail(status)}#{stderr_suffix(stderr)}")
+      end
+
+      # The stderr text, once the pipe reaches EOF or the plugin is gone. EOF
+      # alone is not enough to wait for: a child the plugin left running (an
+      # agent it started, say) inherits the pipe and can hold it open long after
+      # the plugin itself exited or was killed.
+      private def collect_stderr : String
+        exited = false
+        loop do
+          select
+          when text = @stderr.receive
+            return text
+          when timeout(STDERR_GRACE)
+            # One more round after the exit, for output already in the pipe.
+            break if exited
+            exited = @process.terminated?
+          end
+        end
+
+        # Closing our end wakes the drain fiber, which hands over what it has.
+        @process.error.close
+        select
+        when text = @stderr.receive
+          text
+        when timeout(STDERR_GRACE)
+          ""
+        end
       end
 
       # Reads to EOF so a chatty plugin never blocks on a full pipe, but keeps

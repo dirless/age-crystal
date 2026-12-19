@@ -237,19 +237,24 @@ module Age
       getter sequence : UInt64
 
       @suite_id : Bytes
+      @wiped = false
 
       def initialize(@suite_id : Bytes, @key : Bytes, @base_nonce : Bytes, @exporter_secret : Bytes)
         @sequence = 0_u64
       end
 
       # Overwrites the AEAD key, base nonce and exporter secret. Call it when
-      # the context is finished; it cannot be used afterwards.
+      # the context is finished. Every later `seal`, `open` or `export` raises
+      # Age::Error: the zeroed buffers are still a valid key, just one that
+      # everybody knows. Idempotent.
       def wipe : Nil
+        @wiped = true
         Secure.zeroize(@key, @base_nonce, @exporter_secret)
       end
 
       # ContextS.Seal: AEAD seal with the sequence nonce, then advance.
       def seal(aad : Bytes, plaintext : Bytes) : Bytes
+        check_usable
         reject_aad(aad)
         ciphertext = ChaCha20Poly1305.encrypt(@key, nonce, plaintext)
         advance
@@ -258,6 +263,7 @@ module Age
 
       # ContextR.Open: AEAD open with the sequence nonce, then advance.
       def open(aad : Bytes, ciphertext : Bytes) : Bytes
+        check_usable
         reject_aad(aad)
         plaintext = ChaCha20Poly1305.decrypt(@key, nonce, ciphertext)
         advance
@@ -267,7 +273,21 @@ module Age
       # Context.Export (RFC 9180 section 5.3):
       # LabeledExpand(exporter_secret, "sec", exporter_context, L).
       def export(exporter_context : Bytes, length : Int32) : Bytes
+        check_usable
         HPKE.labeled_expand(@suite_id, @exporter_secret, "sec", exporter_context, length)
+      end
+
+      # The default inspect would print the key, nonce and exporter secret.
+      def inspect(io : IO) : Nil
+        io << "#<" << self.class.name << " (secret hidden)>"
+      end
+
+      def to_s(io : IO) : Nil
+        inspect(io)
+      end
+
+      private def check_usable : Nil
+        raise Error.new("HPKE context has been wiped") if @wiped
       end
 
       # Age::ChaCha20Poly1305 implements the RFC 8439 AEAD framing for empty
