@@ -46,6 +46,7 @@ require "./format"
 require "./hpke"
 require "./keys"
 require "./mlkem"
+require "./plugin"
 require "./recipients"
 require "./secure"
 require "./x25519"
@@ -58,13 +59,21 @@ module Age
   MLKEM768X25519_INFO = "age-encryption.org/mlkem768x25519"
 
   # HRPs, without the separator that Bech32.encode appends itself.
-  MLKEM768X25519_RECIPIENT_HRP = "age1pq"
-  MLKEM768X25519_IDENTITY_HRP  = "age-secret-key-pq-"
+  MLKEM768X25519_RECIPIENT_HRP    = "age1pq"
+  MLKEM768X25519_IDENTITY_HRP     = "age-secret-key-pq-"
+  MLKEM768X25519_RECIPIENT_PREFIX = "age1pq1"
 
   # X-Wing sizes (draft-connolly-cfrg-xwing-kem section 5.1).
   MLKEM768X25519_RECIPIENT_SIZE = 1216
   MLKEM768X25519_IDENTITY_SIZE  =   32
   MLKEM768X25519_ENC_SIZE       = 1120
+
+  # Exact Bech32 lengths for those fixed payloads, passed as the decoder's
+  # maximum so an overlength key is refused before any decoding work.
+  MLKEM768X25519_RECIPIENT_MAX_LENGTH = Bech32.encoded_length(
+    MLKEM768X25519_RECIPIENT_HRP, MLKEM768X25519_RECIPIENT_SIZE)
+  MLKEM768X25519_IDENTITY_MAX_LENGTH = Bech32.encoded_length(
+    MLKEM768X25519_IDENTITY_HRP, MLKEM768X25519_IDENTITY_SIZE)
 
   # Wraps the file key to an MLKEM768-X25519 recipient (age1pq1...).
   class MLKEM768X25519Recipient < Recipient
@@ -74,8 +83,13 @@ module Age
 
     def initialize(public_key : PublicKey | String)
       @public_key = public_key.is_a?(String) ? PublicKey.new(public_key) : public_key
-      hrp, bytes = Bech32.decode(@public_key.value, nil)
-      raise Error.new("Invalid recipient key HRP: #{hrp}") unless hrp == MLKEM768X25519_RECIPIENT_HRP
+      unless @public_key.value.starts_with?(MLKEM768X25519_RECIPIENT_PREFIX)
+        raise Error.new("Invalid recipient key format: must start with '#{MLKEM768X25519_RECIPIENT_PREFIX}'")
+      end
+      hrp, bytes = Bech32.decode(@public_key.value, MLKEM768X25519_RECIPIENT_MAX_LENGTH)
+      unless hrp == MLKEM768X25519_RECIPIENT_HRP
+        raise Error.new("Invalid recipient key HRP: #{Plugin::MessageText.fragment(hrp)}")
+      end
       unless bytes.size == MLKEM768X25519_RECIPIENT_SIZE
         raise Error.new("Invalid mlkem768x25519 recipient public key length")
       end
@@ -110,12 +124,15 @@ module Age
     @expanded_key : HPKE::XWingSuite::PrivateKey?
 
     def initialize(identity : String)
-      hrp, bytes = Bech32.decode(identity, nil)
-      raise Error.new("Invalid identity key HRP: #{hrp}") unless hrp == MLKEM768X25519_IDENTITY_HRP
       # Identities are upper case on the wire, and Go refuses the lower-case
-      # form that Bech32 itself would allow.
+      # form that Bech32 itself would allow. Check the prefix before decoding
+      # so a hostile string is refused at its first byte.
       unless identity.starts_with?(SecretKey::PQ_SECRET_KEY_PREFIX)
         raise Error.new("Invalid identity key format: must start with '#{SecretKey::PQ_SECRET_KEY_PREFIX}'")
+      end
+      hrp, bytes = Bech32.decode(identity, MLKEM768X25519_IDENTITY_MAX_LENGTH)
+      unless hrp == MLKEM768X25519_IDENTITY_HRP
+        raise Error.new("Invalid identity key HRP: #{Plugin::MessageText.fragment(hrp)}")
       end
       unless bytes.size == MLKEM768X25519_IDENTITY_SIZE
         raise Error.new("Invalid identity key length")

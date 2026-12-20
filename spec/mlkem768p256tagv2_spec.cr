@@ -153,6 +153,21 @@ describe Age::MLKEM768P256TagV2Recipient do
     assert_raises(Age::Error) { Age::MLKEM768P256TagV2Recipient.new("") }
   end
 
+  it "rejects an overlength recipient before decoding it" do
+    assert_raises_message(Age::Error, "too long") do
+      Age::MLKEM768P256TagV2Recipient.new("age1tagpq1" + "q" * 10_000)
+    end
+  end
+
+  it "caps a wrong-HRP recipient error fragment" do
+    wrong = Age::Bech32.encode("age1tagpq1" + "a" * 500, Bytes.empty)
+    error = assert_raises_message(Age::Error, /Invalid recipient key HRP/) do
+      Age::MLKEM768P256TagV2Recipient.new(wrong)
+    end
+    assert error.message.to_s.bytesize < 150
+    assert error.message.to_s.includes?("...")
+  end
+
   it "rejects a recipient whose P-256 half is not a curve point" do
     _identity, recipient = mlkem768p256tag_keypair
     _, bytes = Age::Bech32.decode(recipient.public_key.value, nil)
@@ -204,6 +219,22 @@ describe Age::MLKEM768P256TagV2Identity do
   it "rejects a lowercase identity" do
     good = hybrid_identity_string(Random::Secure.random_bytes(32))
     assert_raises(Age::Error) { Age::MLKEM768P256TagV2Identity.new(good.downcase) }
+  end
+
+  it "rejects an overlength identity before decoding it" do
+    assert_raises_message(Age::Error, "too long") do
+      Age::MLKEM768P256TagV2Identity.new("AGE-SECRET-KEY-TAGPQ-1" + "A" * 10_000)
+    end
+  end
+
+  it "caps a wrong-HRP identity error fragment" do
+    hrp = "age-secret-key-tagpq-1" + "a" * 51
+    wrong = Age::Bech32.encode(hrp, Bytes.empty).upcase
+    error = assert_raises_message(Age::Error, /Invalid identity key HRP/) do
+      Age::MLKEM768P256TagV2Identity.new(wrong)
+    end
+    assert error.message.to_s.bytesize < 150
+    assert error.message.to_s.includes?("...")
   end
 
   it "round trips a file key" do

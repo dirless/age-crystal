@@ -117,6 +117,12 @@ describe "single encoding per file" do
     Age::MLKEM768X25519Identity.new(secret)
     assert_raises(Age::Error) { Age::MLKEM768X25519Identity.new(secret.downcase) }
   end
+
+  it "rejects an overlength post-quantum secret key before decoding it" do
+    huge = Age::SecretKey.new("AGE-SECRET-KEY-PQ-1" + "A" * 100_000)
+    assert_age_error(/too long/) { huge.public_key }
+    assert_age_error(/too long/) { Age.keypair_from_secret(huge.value) }
+  end
 end
 
 describe "file key size" do

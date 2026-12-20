@@ -66,10 +66,20 @@ module Age
       end
     end
 
+    # Exact encoded length of a payload of *payload_size* bytes under *hrp*:
+    # the HRP, the separator, ceil(payload_size * 8 / 5) data characters, and
+    # the six checksum characters. Callers with a fixed payload pass this as
+    # `decode`'s `max_length`, so a hostile input is refused before any
+    # normalisation, checksum or buffer allocation runs.
+    def self.encoded_length(hrp : String, payload_size : Int32) : Int32
+      hrp.bytesize + 1 + (payload_size * 8 + 4) // 5 + 6
+    end
+
     # Decodes a bech32 string. `max_length` defaults to the BIP-173 cap of 90
     # characters, which is right for segwit-style strings; the age spec removes
-    # that limit for key encodings (a mlkem768x25519 recipient is over 1900
-    # characters), so those callers pass nil.
+    # that limit for key encodings (a mlkem768x25519 recipient is 1959
+    # characters), so callers with a fixed payload pass `encoded_length(hrp,
+    # payload_size)` and callers with an open-ended payload pass nil.
     def self.decode(bech : String, max_length : Int32? = MAX_LENGTH) : {String, Bytes}
       lower = normalise(bech, max_length)
       pos = lower.rindex('1')
@@ -102,7 +112,7 @@ module Age
     private def self.normalise(bech : String, max_length : Int32?) : String
       raise Age::Error.new("Invalid bech32 string: empty") if bech.empty?
       if limit = max_length
-        raise Age::Error.new("Invalid bech32 string: too long") if bech.size > limit
+        raise Age::Error.new("Invalid bech32 string: too long") if bech.bytesize > limit
       end
       flags = case_flags(bech)
       raise Age::Error.new("Invalid bech32 string: mixed case") if flags == CASE_MIXED

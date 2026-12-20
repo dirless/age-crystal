@@ -45,6 +45,7 @@ require "./format"
 require "./hpke"
 require "./keys"
 require "./p256tagv2"
+require "./plugin"
 require "./recipients"
 require "./secure"
 require "./sha256"
@@ -57,13 +58,21 @@ module Age
   MLKEM768P256TAG_STANZA_TYPE = "mlkem768p256tag"
   MLKEM768P256TAG_INFO        = "age-encryption.org/mlkem768p256tag"
 
-  MLKEM768P256TAGV2_RECIPIENT_HRP   = "age1tagpq"
-  MLKEM768P256TAGV2_IDENTITY_HRP    = "age-secret-key-tagpq-"
-  MLKEM768P256TAGV2_IDENTITY_PREFIX = "AGE-SECRET-KEY-TAGPQ-1"
+  MLKEM768P256TAGV2_RECIPIENT_HRP    = "age1tagpq"
+  MLKEM768P256TAGV2_IDENTITY_HRP     = "age-secret-key-tagpq-"
+  MLKEM768P256TAGV2_RECIPIENT_PREFIX = "age1tagpq1"
+  MLKEM768P256TAGV2_IDENTITY_PREFIX  = "AGE-SECRET-KEY-TAGPQ-1"
 
   MLKEM768P256TAGV2_RECIPIENT_SIZE = HPKE::MLKEM768P256Suite::NPK
   MLKEM768P256TAGV2_IDENTITY_SIZE  = HPKE::MLKEM768P256Suite::NSK
   MLKEM768P256TAGV2_ENC_SIZE       = HPKE::MLKEM768P256Suite::NENC
+
+  # Exact Bech32 lengths for those fixed payloads, passed as the decoder's
+  # maximum so an overlength key is refused before any decoding work.
+  MLKEM768P256TAGV2_RECIPIENT_MAX_LENGTH = Bech32.encoded_length(
+    MLKEM768P256TAGV2_RECIPIENT_HRP, MLKEM768P256TAGV2_RECIPIENT_SIZE)
+  MLKEM768P256TAGV2_IDENTITY_MAX_LENGTH = Bech32.encoded_length(
+    MLKEM768P256TAGV2_IDENTITY_HRP, MLKEM768P256TAGV2_IDENTITY_SIZE)
 
   # Wraps the file key to an MLKEM768-P256 recipient (age1tagpq1...).
   class MLKEM768P256TagV2Recipient < Recipient
@@ -74,8 +83,13 @@ module Age
 
     def initialize(public_key : PublicKey | String)
       @public_key = public_key.is_a?(String) ? PublicKey.new(public_key) : public_key
-      hrp, bytes = Bech32.decode(@public_key.value, nil)
-      raise Error.new("Invalid recipient key HRP: #{hrp}") unless hrp == MLKEM768P256TAGV2_RECIPIENT_HRP
+      unless @public_key.value.starts_with?(MLKEM768P256TAGV2_RECIPIENT_PREFIX)
+        raise Error.new("Invalid recipient key format: must start with '#{MLKEM768P256TAGV2_RECIPIENT_PREFIX}'")
+      end
+      hrp, bytes = Bech32.decode(@public_key.value, MLKEM768P256TAGV2_RECIPIENT_MAX_LENGTH)
+      unless hrp == MLKEM768P256TAGV2_RECIPIENT_HRP
+        raise Error.new("Invalid recipient key HRP: #{Plugin::MessageText.fragment(hrp)}")
+      end
       unless bytes.size == MLKEM768P256TAGV2_RECIPIENT_SIZE
         raise Error.new("Invalid mlkem768p256tagv2 recipient public key length")
       end
@@ -122,8 +136,10 @@ module Age
       unless identity.starts_with?(MLKEM768P256TAGV2_IDENTITY_PREFIX)
         raise Error.new("Invalid identity key format: must start with '#{MLKEM768P256TAGV2_IDENTITY_PREFIX}'")
       end
-      hrp, bytes = Bech32.decode(identity, nil)
-      raise Error.new("Invalid identity key HRP: #{hrp}") unless hrp == MLKEM768P256TAGV2_IDENTITY_HRP
+      hrp, bytes = Bech32.decode(identity, MLKEM768P256TAGV2_IDENTITY_MAX_LENGTH)
+      unless hrp == MLKEM768P256TAGV2_IDENTITY_HRP
+        raise Error.new("Invalid identity key HRP: #{Plugin::MessageText.fragment(hrp)}")
+      end
       raise Error.new("Invalid identity key length") unless bytes.size == MLKEM768P256TAGV2_IDENTITY_SIZE
       @seed = bytes
     end

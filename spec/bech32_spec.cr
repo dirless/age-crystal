@@ -76,6 +76,22 @@ describe Age::Bech32 do
       assert_equal data.hexstring, decoded.hexstring
     end
 
+    it "accepts a long key within an exact encoded length and rejects one byte more" do
+      data = Bytes.new(1216, 7_u8)
+      encoded = Age::Bech32.encode("age1pq", data)
+      limit = Age::Bech32.encoded_length("age1pq", 1216)
+
+      assert_equal 1959, limit
+      assert_equal limit, encoded.bytesize
+      assert_equal 2015, Age::Bech32.encoded_length("age1tagpq", 1249)
+      assert_raises_message(Age::Error, "too long") do
+        Age::Bech32.decode(encoded + "q", limit)
+      end
+      hrp, decoded = Age::Bech32.decode(encoded, limit)
+      assert_equal "age1pq", hrp
+      assert_equal data.hexstring, decoded.hexstring
+    end
+
     it "rejects non padding bits" do
       # 5-bit payload of 5 groups (25 bits) cannot carry a whole number of bytes
       # without non-zero padding.

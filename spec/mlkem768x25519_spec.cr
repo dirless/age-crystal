@@ -93,6 +93,23 @@ describe Age::MLKEM768X25519Recipient do
     assert_raises(Age::Error) { Age::MLKEM768X25519Recipient.new(MLKEM_EXAMPLE_RECIPIENT.upcase) }
   end
 
+  it "rejects an overlength recipient before decoding it" do
+    assert_raises_message(Age::Error, "too long") do
+      Age::MLKEM768X25519Recipient.new("age1pq1" + "q" * 10_000)
+    end
+  end
+
+  it "caps a wrong-HRP recipient error fragment" do
+    # A valid Bech32 string under a different HRP that still starts with the
+    # recipient prefix, short enough to reach the HRP check.
+    wrong = Age::Bech32.encode("age1pq1" + "a" * 500, Bytes.empty)
+    error = assert_raises_message(Age::Error, /Invalid recipient key HRP/) do
+      Age::MLKEM768X25519Recipient.new(wrong)
+    end
+    assert error.message.to_s.bytesize < 150
+    assert error.message.to_s.includes?("...")
+  end
+
   it "rejects a file key that is not 16 bytes" do
     _identity, recipient = mlkem_keypair
 
@@ -156,6 +173,22 @@ describe Age::MLKEM768X25519Identity do
     good = Age::Bech32.encode(Age::MLKEM768X25519_IDENTITY_HRP, Random::Secure.random_bytes(32)).upcase
     bad = good[0, good.size - 1] + (good[-1] == 'Q' ? 'P' : 'Q')
     assert_raises(Age::Error) { Age::MLKEM768X25519Identity.new(bad) }
+  end
+
+  it "rejects an overlength identity before decoding it" do
+    assert_raises_message(Age::Error, "too long") do
+      Age::MLKEM768X25519Identity.new("AGE-SECRET-KEY-PQ-1" + "A" * 10_000)
+    end
+  end
+
+  it "caps a wrong-HRP identity error fragment" do
+    hrp = "age-secret-key-pq-1" + "a" * 51
+    wrong = Age::Bech32.encode(hrp, Bytes.empty).upcase
+    error = assert_raises_message(Age::Error, /Invalid identity key HRP/) do
+      Age::MLKEM768X25519Identity.new(wrong)
+    end
+    assert error.message.to_s.bytesize < 150
+    assert error.message.to_s.includes?("...")
   end
 
   it "returns nil for a stanza addressed to another key" do
