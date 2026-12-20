@@ -190,9 +190,9 @@ module Age
             end
         begin
           em = to_bytes(m, k)
-          # The decrypted block is the value the caller receives, so it is
-          # public once the exponentiation is done; the CT harness marks it so.
-          declassify(em)
+          # em stays tracked as secret through OAEP decoding; only the uniform
+          # validity outcome and the public message length are declassified
+          # there.
         ensure
           wipe(m)
         end
@@ -259,10 +259,14 @@ module Age
         end
         valid &= found
 
-        raise Error.new("RSA OAEP decryption error") if valid == 0_u8
+        raise Error.new("RSA OAEP decryption error") if declassified_flag(valid) == 0_u8
 
+        # The message length is public: the caller sees the returned message
+        # length. Declassify the separator position before the bounds check and
+        # slice so only documented outcomes stop being tracked by memcheck.
+        start = declassified_int32(index + 1)
         # A copy, because `db` is wiped below and the caller keeps the message.
-        db[index + 1, db.size - index - 1].dup
+        db[start, db.size - start].dup
       ensure
         Secure.zeroize(seed_mask, seed, db_mask, db)
       end
@@ -1069,6 +1073,24 @@ module Age
       flag[0] = value
       declassify(flag)
       flag[0]
+    end
+
+    # A separator position or message length passed through `declassify`. The
+    # caller learns the message length from the returned bytes, so this is a
+    # public outcome; declassifying only it keeps the rest of OAEP decoding
+    # covered while the slice bounds check does not read undefined words.
+    private def self.declassified_int32(value : Int32) : Int32
+      bytes = Bytes.new(4)
+      bytes[0] = (value >> 24).to_u8!
+      bytes[1] = (value >> 16).to_u8!
+      bytes[2] = (value >> 8).to_u8!
+      bytes[3] = value.to_u8!
+      declassify(bytes)
+      restored = (bytes[0].to_u32 << 24) |
+                 (bytes[1].to_u32 << 16) |
+                 (bytes[2].to_u32 << 8) |
+                 bytes[3].to_u32
+      restored.to_i32!
     end
 
     # Compares two equally long limb arrays, least significant limb first.
