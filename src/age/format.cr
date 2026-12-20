@@ -133,6 +133,7 @@ module Age
     # Parses the header portion of an age file.
     # Returns {stanzas, mac_bytes, header_for_mac_string}.
     def self.parse_header(header : String) : {Array(Stanza), Bytes, String}
+      raise Age::Error.new("Invalid age header: header too large") if header.bytesize > MAX_HEADER_SIZE
       # String#lines(chomp: true) strips a trailing CR, which would drop that byte
       # from the rebuilt MAC input below. age forbids CR anywhere in a header, so
       # reject it up front; with LF-only input the rebuild is byte-exact.
@@ -234,17 +235,17 @@ module Age
     def self.split(data : Bytes) : {String, Bytes}
       pos = 0
       while pos < data.size
+        raise Age::Error.new("Invalid age file: header too large") if pos >= MAX_HEADER_SIZE
         nl = pos
         while nl < data.size && data[nl] != 10_u8
           nl += 1
+          if nl >= MAX_HEADER_SIZE && nl < data.size
+            raise Age::Error.new("Invalid age file: header too large")
+          end
         end
 
         # Check if this line starts with "--- "
-        if nl - pos >= 4 &&
-           data[pos] == 45_u8 &&     # '-'
-           data[pos + 1] == 45_u8 && # '-'
-           data[pos + 2] == 45_u8 && # '-'
-           data[pos + 3] == 32_u8    # ' '
+        if footer_line?(data, pos)
           # Go reads the footer with ReadBytes('\n'), so it must end in a newline.
           raise Age::Error.new("Invalid age file: footer line has no trailing newline") if nl >= data.size
           return {String.new(data[0, nl + 1]), data[nl + 1, data.size - nl - 1]}
@@ -281,7 +282,10 @@ module Age
 
     # True when the line starting at line_start begins with "--- ".
     private def self.footer_line?(header : IO::Memory, line_start : Int32) : Bool
-      buf = header.to_slice
+      footer_line?(header.to_slice, line_start)
+    end
+
+    private def self.footer_line?(buf : Bytes, line_start : Int32) : Bool
       buf.size - line_start >= 4 &&
         buf[line_start] == 45_u8 && buf[line_start + 1] == 45_u8 &&
         buf[line_start + 2] == 45_u8 && buf[line_start + 3] == 32_u8

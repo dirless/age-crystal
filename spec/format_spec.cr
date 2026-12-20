@@ -161,6 +161,28 @@ describe Age::Format do
     it "raises on empty input" do
       assert_raises(Age::Error) { Age::Format.split(Bytes.empty) }
     end
+
+    it "accepts a header of exactly MAX_HEADER_SIZE and rejects one byte more" do
+      footer = "--- #{Age::Format.b64_encode(Bytes.new(32, 0x01_u8))}\n"
+      prefix = "age-encryption.org/v1\n-> X25519 "
+      fill = Age::Format::MAX_HEADER_SIZE - prefix.bytesize - 2 - footer.bytesize
+      exact = prefix + "a" * fill + "\n\n" + footer
+      assert_equal Age::Format::MAX_HEADER_SIZE, exact.bytesize
+
+      header, body = Age::Format.split(exact.to_slice + "PAYLOAD".to_slice)
+      assert_equal exact, header
+      assert_equal "PAYLOAD", String.new(body)
+
+      too_big = prefix + "a" * (fill + 1) + "\n\n" + footer
+      assert_raises_message(Age::Error, "header too large") do
+        Age::Format.split(too_big.to_slice + "PAYLOAD".to_slice)
+      end
+    end
+
+    it "rejects an oversized newline-free input while scanning" do
+      data = Bytes.new(Age::Format::MAX_HEADER_SIZE + 1, 0x61_u8)
+      assert_raises_message(Age::Error, "header too large") { Age::Format.split(data) }
+    end
   end
 
   describe ".parse_header" do
@@ -186,6 +208,22 @@ describe Age::Format do
 
     it "rejects an invalid base64 body" do
       assert_raises(Age::Error) { Age::Format.parse_header("age-encryption.org/v1\n-> X25519 a\n!!!!\n--- mac\n") }
+    end
+
+    it "accepts a header of exactly MAX_HEADER_SIZE and rejects one byte more" do
+      footer = "--- #{Age::Format.b64_encode(Bytes.new(32, 0x01_u8))}\n"
+      prefix = "age-encryption.org/v1\n-> X25519 "
+      fill = Age::Format::MAX_HEADER_SIZE - prefix.bytesize - 2 - footer.bytesize
+      exact = prefix + "a" * fill + "\n\n" + footer
+      assert_equal Age::Format::MAX_HEADER_SIZE, exact.bytesize
+
+      stanzas, mac, _ = Age::Format.parse_header(exact)
+      assert_equal 1, stanzas.size
+      assert_equal "X25519", stanzas[0].type
+      assert_equal 32, mac.size
+
+      too_big = prefix + "a" * (fill + 1) + "\n\n" + footer
+      assert_raises_message(Age::Error, "header too large") { Age::Format.parse_header(too_big) }
     end
   end
 
