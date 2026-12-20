@@ -27,6 +27,37 @@ dependencies:
 
 Run `shards install`.
 
+## Verifying releases
+
+Release tags (`v*`) are protected by repository rulesets: once created, a tag
+cannot be deleted or updated, and only repository administrators can create
+new release tags. Every release created by the release workflow attaches:
+
+- `age-crystal-vX.Y.Z.tar.gz`, a `git archive` of the tagged commit with a
+  top-level `age-crystal-vX.Y.Z/` directory.
+- `age-crystal-vX.Y.Z.tar.gz.sha256`, its SHA-256 checksum in `sha256sum` format.
+- A GitHub artifact attestation (SLSA build provenance) for the archive.
+
+Download and verify them with a GitHub CLI that includes `gh attestation`:
+
+```sh
+gh release download vX.Y.Z --repo dirless/age-crystal \
+  --pattern 'age-crystal-vX.Y.Z.tar.gz*'
+sha256sum -c age-crystal-vX.Y.Z.tar.gz.sha256
+gh attestation verify age-crystal-vX.Y.Z.tar.gz \
+  --repo dirless/age-crystal \
+  --signer-workflow dirless/age-crystal/.github/workflows/release.yml
+```
+
+The attestation is Sigstore-signed by GitHub Actions and binds the archive
+digest to this repository and the release workflow at the tagged commit. You
+can also fetch the tag and inspect the commit directly with
+`git fetch origin tag vX.Y.Z`.
+
+Maintainers may additionally sign tags with their own GPG or SSH keys
+(`git tag -s vX.Y.Z`). When a tag carries a signature, `git verify-tag vX.Y.Z`
+checks it against a signer key you trust.
+
 ## Usage
 
 ```crystal

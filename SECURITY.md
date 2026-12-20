@@ -19,6 +19,18 @@ Reports of the following kinds are especially welcome:
   meant to raise only `Age::Error`.
 - Interoperability bugs with the Go `age` CLI that weaken security.
 
+## Release integrity
+
+Release tags matching `v*` are protected by repository rulesets: they cannot
+be deleted or updated after creation, and only repository administrators can
+create new ones. Releases produced by the release workflow attach a source
+archive of the tagged commit (`age-crystal-vX.Y.Z.tar.gz`), its SHA-256
+checksum, and a GitHub artifact attestation proving the archive came from the
+release workflow at that commit. See the "Verifying releases" section of
+`README.md` for `gh attestation verify` and `sha256sum` commands. Tag signing
+with maintainer GPG or SSH keys is optional and can be checked with
+`git verify-tag`.
+
 ## Supported versions
 
 Fixes are made on the latest release only. Please update to the newest
