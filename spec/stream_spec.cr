@@ -1,4 +1,5 @@
 require "./support/minitest_helper"
+require "./support/allocation_failure"
 
 describe Age::Stream do
   FILE_KEY = Bytes.new(16, 0x42_u8)
@@ -83,6 +84,56 @@ describe Age::Stream do
       recovered = IO::Memory.new
       Age::Stream.decrypt(FILE_KEY, TrickleIO.new(IO::Memory.new(sealed.to_slice), 3), recovered)
       assert_equal plaintext.hexstring, recovered.to_slice.hexstring
+    end
+  end
+
+  describe "allocation failures" do
+    it "allocates encrypt buffers before deriving the stream key" do
+      sizes = [
+        Age::Stream::CHUNK_SIZE + 1,
+        Age::Stream::SEALED_CHUNK_SIZE,
+        12,
+      ]
+      sizes.each do |target_size|
+        input = IO::Memory.new("payload")
+        output = IO::Memory.new
+        AllocationFailure.expect_failure(size: target_size) do
+          Age::Stream.encrypt(FILE_KEY, input, output)
+        end
+
+        recorded = AllocationFailure.recorded
+        refute recorded.any? { |allocation| allocation.size == 32 },
+          "stream key was derived before allocating the buffer of size #{target_size}"
+      end
+    end
+
+    it "allocates decrypt buffers before deriving the stream key" do
+      sealed = Age::Stream.encrypt(FILE_KEY, "payload".to_slice)
+      expected_key = Age::HKDF.sha256(FILE_KEY, sealed[0, 16], "payload".to_slice, 32)
+      sizes = [
+        Age::Stream::SEALED_CHUNK_SIZE + 1,
+        Age::Stream::CHUNK_SIZE,
+        12,
+      ]
+      begin
+        sizes.each do |target_size|
+          input = IO::Memory.new(sealed)
+          output = IO::Memory.new
+          AllocationFailure.expect_failure(size: target_size) do
+            Age::Stream.decrypt(FILE_KEY, input, output)
+          end
+
+          recorded = AllocationFailure.recorded
+          recorded.each_index do |index|
+            next unless recorded[index].size == expected_key.size
+            refute_equal expected_key, AllocationFailure.snapshot_of(index)
+            refute_equal expected_key, AllocationFailure.live_bytes(index)
+          end
+        end
+      ensure
+        AllocationFailure.disarm
+        Age::Secure.zeroize(expected_key)
+      end
     end
   end
 end

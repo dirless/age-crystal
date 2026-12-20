@@ -39,12 +39,14 @@ module Age
 
     def self.encrypt(file_key : Bytes, input : IO, output : IO) : Nil
       nonce = Random::Secure.random_bytes(NONCE_SIZE)
-      stream_key = HKDF.sha256(file_key, nonce, "payload".to_slice, 32)
 
+      # Allocate every buffer before deriving the stream key: a failure here
+      # leaves no derived key behind on the GC heap.
       # One byte past a full chunk is what tells the chunk is not the last one.
       plain = Bytes.new(CHUNK_SIZE + 1)
       sealed = Bytes.new(SEALED_CHUNK_SIZE)
       chunk_nonce = Bytes.new(12)
+      stream_key = HKDF.sha256(file_key, nonce, "payload".to_slice, 32)
       counter = 0_i64
       filled = 0
 
@@ -86,11 +88,12 @@ module Age
       nonce = Bytes.new(NONCE_SIZE)
       raise Age::Error.new("STREAM ciphertext too short") unless read_up_to(input, nonce) == NONCE_SIZE
 
-      stream_key = HKDF.sha256(file_key, nonce, "payload".to_slice, 32)
-
+      # Allocate every buffer before deriving the stream key: a failure here
+      # leaves no derived key behind on the GC heap.
       sealed = Bytes.new(SEALED_CHUNK_SIZE + 1)
       plain = Bytes.new(CHUNK_SIZE)
       chunk_nonce = Bytes.new(12)
+      stream_key = HKDF.sha256(file_key, nonce, "payload".to_slice, 32)
       counter = 0_i64
       filled = 0
 

@@ -23,14 +23,10 @@ module Age
         raise ArgumentError.new("length exceeds 255 * HashLen bytes")
       end
 
-      # Extract: PRK = HMAC-SHA256(salt, IKM). Per RFC 5869 section 2.2, a salt
-      # that is not provided is HashLen zero bytes, which is what the age header
-      # MAC asks for by passing `Bytes.new(0)`.
       output = Bytes.new(length)
       return output if length == 0
 
       key = salt.empty? ? ZERO_SALT : salt
-      prk = HMAC.digest(key, ikm)
 
       # Expand: T(i) = HMAC(PRK, T(i-1) || info || i), with T(0) empty. The
       # T(i-1) prefix, the info string and the counter share one buffer that is
@@ -50,11 +46,20 @@ module Age
       # HashLen) and the whole of it becomes T(i-1) for the next block.
       digest = uninitialized StaticArray(UInt8, SHA256::DIGEST_SIZE)
       storage = info.size <= SHA256::DIGEST_SIZE ? stack.to_slice : Bytes.new(SHA256::DIGEST_SIZE + info.size + 1)
-      # One context for every block: the PRK is expanded once and then the
-      # inner and outer padding states are reset per block, so nothing is
-      # allocated per block.
-      hmac = HMAC::Context.new(prk)
+      # The PRK is derived inside the protected region and the context is
+      # allocated there too, so an allocation failure at any point after the
+      # derivation still reaches the ensure and wipes the PRK.
+      prk : Bytes?
+      hmac : HMAC::Context?
       begin
+        # Extract: PRK = HMAC-SHA256(salt, IKM). Per RFC 5869 section 2.2, a
+        # salt that is not provided is HashLen zero bytes, which is what the
+        # age header MAC asks for by passing `Bytes.new(0)`.
+        prk = HMAC.digest(key, ikm)
+        # One context for every block: the PRK is expanded once and then the
+        # inner and outer padding states are reset per block, so nothing is
+        # allocated per block.
+        hmac = HMAC::Context.new(prk)
         buffer = storage[0, SHA256::DIGEST_SIZE + info.size + 1]
         info.copy_to(buffer + SHA256::DIGEST_SIZE)
         counter_offset = SHA256::DIGEST_SIZE + info.size
@@ -84,7 +89,7 @@ module Age
 
         output
       ensure
-        hmac.wipe
+        hmac.try &.wipe
         Secure.zeroize(prk, storage, digest.to_slice)
       end
     end
