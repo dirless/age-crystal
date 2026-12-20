@@ -38,7 +38,7 @@ Two things to know about it: it inspects the working tree, not the staged snapsh
 
 `.ameba.yml` disables exactly one rule, `Naming/BlockParameterName`, because single-letter block params (`|t|`, `|c|`, `|s|`, `|l|`) are how the crypto loops name their indices (see the comment in the file). Every other ameba finding was fixed in the source rather than excluded, so a new finding is always a real one: fix it, do not add per-file exclusions.
 
-`shard.lock` pins both dev dependencies (ameba 1.7.0 and `minitest` at krikri's fork commit). Commit lock changes only when you mean to move a pin; a plain `shards install` with an unrelated shard.yml edit can still rewrite it.
+`shard.lock` pins both dev dependencies (ameba 1.7.0 at commit `9a19f5f98abdf792a5a0ef6ca5c5d89459740e2f` and `minitest` at krikri's fork commit). Commit lock changes only when you mean to move a pin; a plain `shards install` with an unrelated shard.yml edit can still rewrite it.
 
 ## Layout
 
