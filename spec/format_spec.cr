@@ -90,6 +90,58 @@ describe Age::Format do
     assert_equal expected.hexstring, mac.hexstring
   end
 
+  describe ".write_header validation" do
+    it "rejects an empty stanza list" do
+      assert_raises_message(Age::Error, "no recipient stanzas") do
+        Age::Format.write_header([] of Age::Format::Stanza, Bytes.new(16))
+      end
+    end
+
+    it "accepts 1024 stanzas and rejects 1025" do
+      stanza = Age::Format::Stanza.new("x", [] of String, Bytes.new(32))
+      at_cap = Array.new(Age::Format::MAX_STANZAS) { stanza }
+      header = Age::Format.write_header(at_cap, Bytes.new(16))
+      parsed, _, _ = Age::Format.parse_header(header)
+      assert_equal Age::Format::MAX_STANZAS, parsed.size
+
+      assert_raises_message(Age::Error, "1024") do
+        Age::Format.write_header(at_cap + [stanza], Bytes.new(16))
+      end
+    end
+
+    it "accepts 128 arguments on a stanza and rejects 129" do
+      body = Bytes.new(32)
+      at_cap = Age::Format::Stanza.new("x", Array.new(Age::Format::MAX_STANZA_ARGS, "a"), body)
+      header = Age::Format.write_header([at_cap], Bytes.new(16))
+      parsed, _, _ = Age::Format.parse_header(header)
+      assert_equal Age::Format::MAX_STANZA_ARGS, parsed.first.args.size
+
+      over = Age::Format::Stanza.new("x", Array.new(Age::Format::MAX_STANZA_ARGS + 1, "a"), body)
+      assert_raises_message(Age::Error, "128") do
+        Age::Format.write_header([over], Bytes.new(16))
+      end
+    end
+
+    it "accepts a header at MAX_HEADER_SIZE and rejects one byte over" do
+      file_key = Bytes.new(16)
+      body = Bytes.new(48 * 16_130)
+      probe = Age::Format::Stanza.new("x", [] of String, body)
+      slack = Age::Format::MAX_HEADER_SIZE - Age::Format.write_header([probe], file_key).bytesize
+      assert slack > 0
+
+      at_cap = Age::Format::Stanza.new("x", ["a" * (slack - 1)], body)
+      header = Age::Format.write_header([at_cap], file_key)
+      assert_equal Age::Format::MAX_HEADER_SIZE, header.bytesize
+      parsed, _, _ = Age::Format.read_header(IO::Memory.new(header + "PAYLOAD"))
+      assert_equal 1, parsed.size
+
+      over = Age::Format::Stanza.new("x", ["a" * slack], body)
+      assert_raises_message(Age::Error, "cannot exceed") do
+        Age::Format.write_header([over], file_key)
+      end
+    end
+  end
+
   describe ".split" do
     it "returns the raw body after the footer line" do
       data = "age-encryption.org/v1\n-> X25519 a\n...\n--- mac\nPAYLOAD".to_slice

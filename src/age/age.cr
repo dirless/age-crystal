@@ -322,18 +322,19 @@ module Age
         stanzas.concat(produced)
       end
       validate_stanzas(stanzas, postquantum_count)
-      output.write(checked_header(stanzas, file_key).to_slice)
+      output.write(Format.write_header(stanzas, file_key).to_slice)
       Stream.encrypt(file_key, input, output)
     ensure
       Secure.zeroize(file_key)
     end
   end
 
-  # Refuses a stanza list the header format cannot hold, before anything is
+  # Refuses a stanza list the header format cannot mix, before anything is
   # written. The mixing checks run on the produced stanzas because passthrough
   # and plugin recipients do not report `scrypt?` or `postquantum?` for what
   # they actually wrapped, and per-recipient checks cannot cover a
-  # multi-stanza plugin.
+  # multi-stanza plugin. Format.write_header enforces the parser's count,
+  # argument and size caps.
   private def self.validate_stanzas(stanzas : Array(Format::Stanza), postquantum_count : Int32) : Nil
     # An scrypt stanza must be alone in the header, as the age spec requires.
     if stanzas.size > 1 && stanzas.any? { |stanza| stanza.type == "scrypt" }
@@ -344,26 +345,6 @@ module Age
     if postquantum_count > 0 && postquantum_count < stanzas.size
       raise Error.new("A post-quantum stanza cannot be mixed with a classical stanza")
     end
-    # The parser (and Go's) refuses files past these caps, so the writer must
-    # not produce them.
-    if stanzas.size > Format::MAX_STANZAS
-      raise Error.new("A header cannot hold more than #{Format::MAX_STANZAS} recipient stanzas")
-    end
-    stanzas.each do |stanza|
-      if stanza.args.size > Format::MAX_STANZA_ARGS
-        raise Error.new("A stanza cannot have more than #{Format::MAX_STANZA_ARGS} arguments")
-      end
-    end
-  end
-
-  # Serialises the header and refuses to hand one to the output that
-  # `read_header` would stop reading halfway through.
-  private def self.checked_header(stanzas : Array(Format::Stanza), file_key : Bytes) : String
-    header = Format.write_header(stanzas, file_key)
-    if header.bytesize > Format::MAX_HEADER_SIZE
-      raise Error.new("A header cannot exceed #{Format::MAX_HEADER_SIZE} bytes")
-    end
-    header
   end
 
   # Whether a produced stanza counts as post-quantum for the mixing check.

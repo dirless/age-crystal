@@ -82,17 +82,30 @@ module Age
     record Stanza, type : String, args : Array(String), body : Bytes
 
     # Serialises stanzas + MAC into the age header string (including the trailing newline).
-    # Raises Age::Error for a type or argument the parser would refuse: a space
-    # or newline in one would otherwise write extra arguments, or whole stanzas
-    # that no recipient produced and the mixing checks never saw.
+    # Raises Age::Error for anything its own parser would refuse: an empty stanza
+    # list, more than MAX_STANZAS stanzas, more than MAX_STANZA_ARGS arguments on
+    # one stanza, a type or argument with invalid characters (a space or newline
+    # would write extra arguments or stanzas no recipient produced), or a
+    # serialized header larger than MAX_HEADER_SIZE.
     def self.write_header(stanzas : Array(Stanza), file_key : Bytes) : String
+      raise Age::Error.new("Age header has no recipient stanzas") if stanzas.empty?
+      if stanzas.size > MAX_STANZAS
+        raise Age::Error.new("A header cannot hold more than #{MAX_STANZAS} recipient stanzas")
+      end
+
+      stanzas.each do |s|
+        if s.args.size > MAX_STANZA_ARGS
+          raise Age::Error.new("A stanza cannot have more than #{MAX_STANZA_ARGS} arguments")
+        end
+        unless valid_string?(s.type) && s.args.all? { |arg| valid_string?(arg) }
+          raise Age::Error.new("Invalid stanza: the type and every argument must be non-empty printable ASCII without spaces")
+        end
+      end
+
       io = IO::Memory.new
       io.puts MAGIC
 
       stanzas.each do |s|
-        unless valid_string?(s.type) && s.args.all? { |arg| valid_string?(arg) }
-          raise Age::Error.new("Invalid stanza: the type and every argument must be non-empty printable ASCII without spaces")
-        end
         io.puts "-> #{([s.type] + s.args).join(' ')}"
         write_b64_body(io, s.body)
       end
@@ -110,7 +123,11 @@ module Age
       io.print " "
       io.puts b64_encode(mac)
 
-      io.to_s
+      header = io.to_s
+      if header.bytesize > MAX_HEADER_SIZE
+        raise Age::Error.new("A header cannot exceed #{MAX_HEADER_SIZE} bytes")
+      end
+      header
     end
 
     # Parses the header portion of an age file.
