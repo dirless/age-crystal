@@ -55,20 +55,11 @@ jobs:
         with:
           crystal: latest
       - run: shards install --frozen
-      - name: Zeroization compiles to a volatile store
-        # The wipe is only enforceable because it lowers to LLVM's volatile
-        # memset. Prove it on the optimized IR, where a plain store loop would
-        # already be gone, rather than trusting the source.
-        run: |
-          cat > zeroize_ir_check.cr <<'CRYSTAL'
-          require "./src/age-crystal"
-
-          buf = Bytes.new(32, 0x41_u8)
-          Age::Secure.zeroize(buf)
-          puts buf[0]
-          CRYSTAL
-          crystal build --release --emit llvm-ir zeroize_ir_check.cr
-          grep -E 'llvm\.memset\.p0\.i64\(ptr[^)]*i1 true' zeroize_ir_check.ll
+      - name: Zeroization compiles to volatile stores (with negative control)
+        # Build each Age::Secure.zeroize overload on its own so a volatile
+        # memset match is tied to that specialization, and require the same
+        # grep to fail on a deliberately eliminable non-volatile store loop.
+        run: bash .github/scripts/check-zeroize-ir.sh
 
   bench:
     # Absolute latency budgets only mean something on a quiet machine, so this
