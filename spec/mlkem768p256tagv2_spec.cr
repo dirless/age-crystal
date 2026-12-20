@@ -201,6 +201,11 @@ describe Age::MLKEM768P256TagV2Identity do
     assert_raises(Age::Error) { Age::MLKEM768P256TagV2Identity.new(short) }
   end
 
+  it "rejects a lowercase identity" do
+    good = hybrid_identity_string(Random::Secure.random_bytes(32))
+    assert_raises(Age::Error) { Age::MLKEM768P256TagV2Identity.new(good.downcase) }
+  end
+
   it "round trips a file key" do
     identity, recipient = mlkem768p256tag_keypair
     file_key = Random::Secure.random_bytes(Age::FILE_KEY_SIZE)

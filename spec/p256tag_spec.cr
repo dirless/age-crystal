@@ -118,6 +118,11 @@ describe Age::P256TagIdentity do
     end
   end
 
+  it "rejects a lowercase identity" do
+    good = Age::Bech32.encode(Age::P256TAG_IDENTITY_HRP, Random::Secure.random_bytes(32)).upcase
+    assert_raises(Age::Error) { Age::P256TagIdentity.new(good.downcase) }
+  end
+
   it "rejects an identity with a corrupted checksum" do
     _identity, _recipient = p256tag_keypair
     good = Age::Bech32.encode(Age::P256TAG_IDENTITY_HRP, Random::Secure.random_bytes(32)).upcase

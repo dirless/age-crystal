@@ -121,6 +121,11 @@ describe Age::P256TagV2Identity do
     assert_raises(Age::Error) { Age::P256TagV2Identity.new(short) }
   end
 
+  it "rejects a lowercase identity" do
+    good = Age::Bech32.encode(Age::P256TAG_IDENTITY_HRP, Random::Secure.random_bytes(32)).upcase
+    assert_raises(Age::Error) { Age::P256TagV2Identity.new(good.downcase) }
+  end
+
   it "round trips a file key" do
     identity, recipient = p256tagv2_keypair
     file_key = Random::Secure.random_bytes(Age::FILE_KEY_SIZE)

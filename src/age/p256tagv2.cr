@@ -120,6 +120,9 @@ module Age
     @hash_v1 : Bytes
 
     def initialize(identity : String)
+      unless identity.starts_with?(P256TAG_IDENTITY_PREFIX)
+        raise Error.new("Invalid identity key format: must start with '#{P256TAG_IDENTITY_PREFIX}'")
+      end
       hrp, bytes = Bech32.decode(identity)
       raise Error.new("Invalid identity key HRP: #{hrp}") unless hrp == P256TAG_IDENTITY_HRP
       raise Error.new("Invalid identity key length") unless bytes.size == 32

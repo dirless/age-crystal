@@ -57,8 +57,9 @@ module Age
   MLKEM768P256TAG_STANZA_TYPE = "mlkem768p256tag"
   MLKEM768P256TAG_INFO        = "age-encryption.org/mlkem768p256tag"
 
-  MLKEM768P256TAGV2_RECIPIENT_HRP = "age1tagpq"
-  MLKEM768P256TAGV2_IDENTITY_HRP  = "age-secret-key-tagpq-"
+  MLKEM768P256TAGV2_RECIPIENT_HRP   = "age1tagpq"
+  MLKEM768P256TAGV2_IDENTITY_HRP    = "age-secret-key-tagpq-"
+  MLKEM768P256TAGV2_IDENTITY_PREFIX = "AGE-SECRET-KEY-TAGPQ-1"
 
   MLKEM768P256TAGV2_RECIPIENT_SIZE = HPKE::MLKEM768P256Suite::NPK
   MLKEM768P256TAGV2_IDENTITY_SIZE  = HPKE::MLKEM768P256Suite::NSK
@@ -118,6 +119,9 @@ module Age
     @hash_v1 : Bytes?
 
     def initialize(identity : String)
+      unless identity.starts_with?(MLKEM768P256TAGV2_IDENTITY_PREFIX)
+        raise Error.new("Invalid identity key format: must start with '#{MLKEM768P256TAGV2_IDENTITY_PREFIX}'")
+      end
       hrp, bytes = Bech32.decode(identity, nil)
       raise Error.new("Invalid identity key HRP: #{hrp}") unless hrp == MLKEM768P256TAGV2_IDENTITY_HRP
       raise Error.new("Invalid identity key length") unless bytes.size == MLKEM768P256TAGV2_IDENTITY_SIZE

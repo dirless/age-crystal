@@ -68,8 +68,9 @@ module Age
   P256TAG_INFO = "age-encryption.org/p256tag"
 
   # HRPs, without the separator that Bech32.encode appends itself.
-  P256TAG_RECIPIENT_HRP = "age1tag"
-  P256TAG_IDENTITY_HRP  = "age-secret-key-tag-"
+  P256TAG_RECIPIENT_HRP   = "age1tag"
+  P256TAG_IDENTITY_HRP    = "age-secret-key-tag-"
+  P256TAG_IDENTITY_PREFIX = "AGE-SECRET-KEY-TAG-1"
 
   # Length of the truncated recipient hash the tag commits to.
   P256TAG_TAG_SIZE = 4
@@ -151,6 +152,9 @@ module Age
     @recipient_hash : Bytes
 
     def initialize(identity : String)
+      unless identity.starts_with?(P256TAG_IDENTITY_PREFIX)
+        raise Error.new("Invalid identity key format: must start with '#{P256TAG_IDENTITY_PREFIX}'")
+      end
       hrp, bytes = Bech32.decode(identity)
       raise Error.new("Invalid identity key HRP: #{hrp}") unless hrp == P256TAG_IDENTITY_HRP
       raise Error.new("Invalid identity key length") unless bytes.size == 32
