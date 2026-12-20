@@ -140,9 +140,7 @@ module Age
       crt : CrtParameters? = nil,
     ) : Bytes
       n_bytes = trim(modulus)
-      d_bytes = trim(private_exponent)
       raise Error.new("RSA modulus is zero") if n_bytes.empty?
-      raise Error.new("RSA private exponent is zero") if d_bytes.empty?
       # Same range checks as the encrypting side: a modulus with an empty top
       # limb is not a modulus, and the limb arithmetic needs gcd(n, 2^32) = 1.
       raise Error.new("RSA modulus has a zero top limb") if modulus.size - n_bytes.size >= 4
@@ -156,8 +154,21 @@ module Age
 
       len = (k + 3) // 4
       n = to_limbs(n_bytes, len)
+      # The private exponent is secret: it is parsed straight into a fixed
+      # modulus-width limb array, never trimmed by an early-exit scan.
+      d, d_overflow = to_fixed_limbs(private_exponent, len)
       c = to_limbs(ciphertext, len)
       begin
+        # Fold every limb before branching so the all-zero check does not
+        # depend on where the first nonzero byte of d sits. Both checks are
+        # malformed-key outcomes that surface as errors, so the flag is
+        # declassified for the constant-time harness.
+        d_acc = 0_u32
+        d.each { |limb| d_acc |= limb }
+        zero_flag = 1_u8 &- nonzero_byte(d_acc)
+        raise Error.new("RSA private exponent is zero") if declassified_flag(zero_flag) != 0_u8
+        raise Error.new("RSA private exponent is larger than its modulus") if declassified_flag(nonzero_byte(d_overflow.to_u32)) != 0_u8
+
         raise Error.new("RSA modulus must be odd") unless n[0].odd?
         # RSAEP is defined for 0 <= c < n, and a ciphertext at or above the
         # modulus can only come from a corrupted or hostile stanza.
@@ -170,20 +181,24 @@ module Age
         # the plain private exponentiation.
         m = if parameters = crt
               if crt_matches?(n, parameters)
-                crt_mod_pow(c, d_bytes, n, parameters)
+                crt_mod_pow(c, d, n, parameters)
               else
-                mod_pow_secret(c, d_bytes, n)
+                mod_pow_secret(c, d, n)
               end
             else
-              mod_pow_secret(c, d_bytes, n)
+              mod_pow_secret(c, d, n)
             end
         begin
           em = to_bytes(m, k)
+          # The decrypted block is the value the caller receives, so it is
+          # public once the exponentiation is done; the CT harness marks it so.
+          declassify(em)
         ensure
           wipe(m)
         end
       ensure
         wipe(n)
+        wipe(d)
         wipe(c)
       end
 
@@ -417,23 +432,21 @@ module Age
     # full modulus width runs the same squarings and multiplications whatever
     # the exponent is, the table lookup reads every entry through a mask, and
     # the final reduction is a masked select, so no branch depends on d.
-    private def self.mod_pow_secret(base : Array(UInt32), exponent : Bytes, n : Array(UInt32),
+    # *exponent* is the fixed modulus-width limb array produced by
+    # `to_fixed_limbs`, so the window loop reads every nibble without padding,
+    # copying, or guessing the exponent's bit length.
+    private def self.mod_pow_secret(base : Array(UInt32), exponent : Array(UInt32), n : Array(UInt32),
                                     windows : Int32? = nil) : Array(UInt32)
       len = n.size
       window_count = windows || (len * 8)
+      raise Error.new("RSA private exponent width does not match its modulus") unless exponent.size * 8 == window_count
       n0inv = mont_n0inv(n[0])
       n_s = limb_slice(n)
       scratch = StaticArray(UInt32, SCRATCH_LIMBS).new(0_u32)
       t = scratch.to_slice[0, len + 2]
 
-      # Left-pad the exponent to the full width the window loop reads so it is
-      # the same for every key and never reveals the exponent's bit length.
-      exp_bytes = (window_count + 1) // 2
-      raise Error.new("RSA private exponent is larger than its modulus") if exponent.size > exp_bytes
-      padded = Bytes.new(exp_bytes)
       table = Array(Array(UInt32)).new(16)
       begin
-        exponent.copy_to(padded + (exp_bytes - exponent.size))
         r, r2 = mont_r_and_r2(n)
 
         # 16-entry table of factor^i in Montgomery form.
@@ -455,8 +468,10 @@ module Age
 
         window = 0
         while window < window_count
-          byte = padded[window >> 1]
-          digit = (window & 1) == 0 ? (byte >> 4) : (byte & 0x0F_u8)
+          # Read the exponent MSB first, one nibble per window.
+          limb_index = exponent.size - 1 - (window >> 3)
+          shift = (7 - (window & 7)) * 4
+          digit = ((exponent[limb_index] >> shift) & 0x0F_u32).to_u8!
 
           4.times do
             mont_mul(limb_slice(result), limb_slice(result), n_s, n0inv, t, limb_slice(tmp))
@@ -503,54 +518,38 @@ module Age
         wipe(selected)
         wipe(one)
         table.each { |memo| wipe(memo) }
-        Secure.zeroize(padded)
         Secure.zeroize(scratch.to_slice)
       end
     end
 
     # Whether a CRT hint really belongs to *n*: the primes multiply back to the
     # modulus and iqmp is q^-1 mod p, not the p^-1 mod q that some exporters
-    # write. The multiplications and the reduction run for a length fixed by
-    # the key's shape, and the equality checks fold every limb into one
-    # accumulator and branch once at the end, so no early exit follows the
-    # secret primes. What stays variable: the shape checks and the oddness
-    # check return early, and those depend on the byte lengths of the hint
-    # (public in the key file) or reject a malformed key outright.
+    # write. The primes and iqmp are parsed into fixed half-width limb arrays
+    # with no early-exit scan on leading zero bytes. Every check folds its
+    # result into a mask, so no branch follows the secret primes; the final
+    # combined validity bit is declassified because a malformed key hint is a
+    # key-file outcome, not a secret.
     private def self.crt_matches?(n : Array(UInt32), crt : CrtParameters) : Bool
-      p_bytes = trim(crt.p)
-      q_bytes = trim(crt.q)
-      iqmp_bytes = trim(crt.iqmp)
-      len = n.size
-      len_p = (p_bytes.size + 3) // 4
-      len_q = (q_bytes.size + 3) // 4
-      return false unless crt_shapes_ok?(p_bytes, q_bytes, iqmp_bytes, len, len_p, len_q)
-
-      p = to_limbs(p_bytes, len_p)
-      q = to_limbs(q_bytes, len_q)
+      len_p = (n.size + 1) // 2
+      p, p_overflow = to_fixed_limbs(crt.p, len_p)
+      q, q_overflow = to_fixed_limbs(crt.q, len_p)
+      iqmp, iqmp_overflow = to_fixed_limbs(crt.iqmp, len_p)
       begin
-        return false unless p[0].odd? && q[0].odd?
-        return false unless primes_match?(p, q, n)
-        return false unless iqmp_matches?(p, q, iqmp_bytes)
+        fits = eq_mask((p_overflow | q_overflow | iqmp_overflow).to_u32, 0_u32)
+        primes = primes_match?(p, q, n)
+        iq = iqmp_matches?(p, q, iqmp)
+        valid = fits & primes & iq
+        declassified_flag((valid & 1_u32).to_u8!) != 0_u8
       ensure
         wipe(p)
         wipe(q)
+        wipe(iqmp)
       end
-      true
     end
 
-    # The cheap shape checks that keep the arithmetic below in bounds: non-empty
-    # parts, primes no wider than the modulus, and an iqmp that fits in the
-    # prime it belongs to.
-    private def self.crt_shapes_ok?(p_bytes : Bytes, q_bytes : Bytes, iqmp_bytes : Bytes,
-                                    len : Int32, len_p : Int32, len_q : Int32) : Bool
-      return false if p_bytes.empty? || q_bytes.empty? || iqmp_bytes.empty?
-      return false if len_p > len || len_q > len || len_p + len_q > len + 1
-      return false if iqmp_bytes.size > len_p * 4
-      true
-    end
-
-    # Whether the two primes multiply back to *n*.
-    private def self.primes_match?(p : Array(UInt32), q : Array(UInt32), n : Array(UInt32)) : Bool
+    # Whether the two primes multiply back to *n*, as an all-ones or all-zeros
+    # mask.
+    private def self.primes_match?(p : Array(UInt32), q : Array(UInt32), n : Array(UInt32)) : UInt32
       product = mul_limbs(p, q)
       result = product_matches?(product, n)
       wipe(product)
@@ -560,44 +559,39 @@ module Age
     # Whether q * iqmp is 1 modulo p, which is the only reading of iqmp that
     # makes the recombination step below correct. Every limb is folded into one
     # difference accumulator (and the iqmp < p comparison into a borrow chain),
-    # with a single branch on the combined result.
-    private def self.iqmp_matches?(p : Array(UInt32), q : Array(UInt32), iqmp_bytes : Bytes) : Bool
-      iqmp = to_limbs(iqmp_bytes, p.size)
+    # and the result is returned as an all-ones or all-zeros mask.
+    private def self.iqmp_matches?(p : Array(UInt32), q : Array(UInt32), iqmp : Array(UInt32)) : UInt32
+      # iqmp < p exactly when iqmp - p borrows out of the top limb.
+      borrow = 0_u64
+      i = 0
+      while i < p.size
+        borrow = ((iqmp[i].to_u64 &- p[i].to_u64 &- borrow) >> 32) & 1_u64
+        i += 1
+      end
+      diff = (1_u32 &- borrow.to_u32)
+
+      wide = mul_limbs(q, iqmp)
       begin
-        # iqmp < p exactly when iqmp - p borrows out of the top limb.
-        borrow = 0_u64
-        i = 0
-        while i < p.size
-          borrow = ((iqmp[i].to_u64 &- p[i].to_u64 &- borrow) >> 32) & 1_u64
+        residue = reduce_mod(wide, p)
+      ensure
+        wipe(wide)
+      end
+      begin
+        diff |= residue[0] ^ 1_u32
+        i = 1
+        while i < residue.size
+          diff |= residue[i]
           i += 1
         end
-        diff = (1_u32 &- borrow.to_u32)
-
-        wide = mul_limbs(q, iqmp)
-        begin
-          residue = reduce_mod(wide, p)
-        ensure
-          wipe(wide)
-        end
-        begin
-          diff |= residue[0] ^ 1_u32
-          i = 1
-          while i < residue.size
-            diff |= residue[i]
-            i += 1
-          end
-        ensure
-          wipe(residue)
-        end
-        diff == 0_u32
       ensure
-        wipe(iqmp)
+        wipe(residue)
       end
+      eq_mask(diff, 0_u32)
     end
 
-    # True when the wide product of the two CRT primes equals *n*. Differences
-    # accumulate over every limb, with one branch on the total.
-    private def self.product_matches?(product : Array(UInt32), n : Array(UInt32)) : Bool
+    # All ones when the wide product of the two CRT primes equals *n*, all
+    # zeros otherwise. Differences accumulate over every limb.
+    private def self.product_matches?(product : Array(UInt32), n : Array(UInt32)) : UInt32
       diff = 0_u32
       i = 0
       limit = Math.max(n.size, product.size)
@@ -607,7 +601,7 @@ module Age
         diff |= a ^ b
         i += 1
       end
-      diff == 0_u32
+      eq_mask(diff, 0_u32)
     end
 
     # Full schoolbook product of two limb arrays, as wide as both together.
@@ -635,23 +629,18 @@ module Age
     # and the recombination m = mq + q * ((mp - mq) * iqmp mod p) is a handful
     # of Montgomery multiplications. The reductions, the Montgomery constants and
     # the subtractive step use masked selects, so no branch compares a value
-    # derived from the secret primes. Variable-time parts that remain: the
-    # byte lengths of p, q and iqmp (limb counts), the oddness check that
-    # rejects a malformed key, and the data-dependent loop bounds of the
-    # public ciphertext and the plain modulus.
-    private def self.crt_mod_pow(c : Array(UInt32), exponent : Bytes, n : Array(UInt32),
+    # derived from the secret primes. p, q and iqmp come from the fixed-width
+    # parse that `crt_matches?` already accepted, so they fit half-width limbs
+    # and are odd; the remaining variable-time loop bounds follow the public
+    # ciphertext and modulus.
+    private def self.crt_mod_pow(c : Array(UInt32), exponent : Array(UInt32), n : Array(UInt32),
                                  crt : CrtParameters) : Array(UInt32)
-      p_bytes = trim(crt.p)
-      q_bytes = trim(crt.q)
-      iqmp_bytes = trim(crt.iqmp)
-      raise Error.new("RSA CRT parameters are empty") if p_bytes.empty? || q_bytes.empty? || iqmp_bytes.empty?
-      len_p = (p_bytes.size + 3) // 4
-      len_q = (q_bytes.size + 3) // 4
+      raise Error.new("RSA CRT parameters are empty") if crt.p.empty? || crt.q.empty? || crt.iqmp.empty?
+      len_p = (n.size + 1) // 2
       scratch = StaticArray(UInt32, SCRATCH_LIMBS).new(0_u32)
       begin
-        p = to_limbs(p_bytes, len_p)
-        q = to_limbs(q_bytes, len_q)
-        raise Error.new("RSA prime factor must be odd") unless p[0].odd? && q[0].odd?
+        p = to_limbs(crt.p, len_p)
+        q = to_limbs(crt.q, len_p)
 
         windows = n.size * 8
         cp = reduce_mod(c, p)
@@ -665,7 +654,7 @@ module Age
         p_s = limb_slice(p)
         mq_p = reduce_mod(mq, p)
         diff = mod_sub(mp, mq_p, p)
-        iqmp_p = to_limbs(iqmp_bytes, len_p)
+        iqmp_p = to_limbs(crt.iqmp, len_p)
         diff_m = Array(UInt32).new(len_p, 0_u32)
         iq_m = Array(UInt32).new(len_p, 0_u32)
         prod_m = Array(UInt32).new(len_p, 0_u32)
@@ -975,8 +964,10 @@ module Age
     end
 
     # Little-endian 32-bit limbs of a big-endian byte string, which is left
-    # padded when len * 4 is larger than the string. Whole eight-byte groups
-    # decode as one UInt64, which covers two limbs per group.
+    # padded when len * 4 is larger than the string and truncated from the top
+    # when it is smaller. The work depends only on the lengths, never on the
+    # byte values. Whole eight-byte groups decode as one UInt64, which covers
+    # two limbs per group.
     private def self.to_limbs(bytes : Bytes, len : Int32) : Array(UInt32)
       limbs = Array(UInt32).new(len, 0_u32)
       src = bytes.size
@@ -1032,12 +1023,52 @@ module Age
     end
 
     # The value without leading zero bytes, which is the SSH mpint padding.
+    # Only for public values (moduli, public exponents): the loop stops at the
+    # first nonzero byte, so secret values go through `to_fixed_limbs` instead.
     private def self.trim(bytes : Bytes) : Bytes
       offset = 0
       while offset < bytes.size && bytes[offset] == 0
         offset += 1
       end
       bytes[offset, bytes.size - offset]
+    end
+
+    # Parses a secret big-endian byte string into exactly *len* little-endian
+    # 32-bit limbs. Every byte is visited with no early exit, so the work
+    # depends only on the public input length and *len*, never on the position
+    # of the first nonzero byte. Bytes above the width are dropped; *overflow*
+    # is the OR of them, nonzero when the value does not fit.
+    private def self.to_fixed_limbs(bytes : Bytes, len : Int32) : {Array(UInt32), UInt8}
+      drop = bytes.size - len * 4
+      overflow = 0_u8
+      i = 0
+      while i < drop
+        overflow |= bytes[i]
+        i += 1
+      end
+      {to_limbs(bytes, len), overflow}
+    end
+
+    # 1 when *value* is nonzero, 0 when zero, computed without a branch so the
+    # result can be declassified or masked before anything tests it.
+    private def self.nonzero_byte(value : UInt32) : UInt8
+      ((value | (0_u32 &- value)) >> 31).to_u8!
+    end
+
+    # Marks a value the RSA code publishes or treats as a key-validity outcome
+    # as defined for the constant-time harness, which redefines this method.
+    # A no-op in normal builds.
+    private def self.declassify(bytes : Bytes) : Nil
+    end
+
+    # A one-byte flag passed through `declassify`, so a branch on a validation
+    # outcome the caller learns from an error does not read an undefined byte
+    # under Valgrind while the computation that produced it stays covered.
+    private def self.declassified_flag(value : UInt8) : UInt8
+      flag = Bytes.new(1)
+      flag[0] = value
+      declassify(flag)
+      flag[0]
     end
 
     # Compares two equally long limb arrays, least significant limb first.

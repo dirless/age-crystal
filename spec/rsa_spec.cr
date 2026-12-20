@@ -157,6 +157,12 @@ private def rsa_hex(value : String) : Bytes
   value.hexbytes
 end
 
+private def rsa_zero_prefixed(value : Bytes, zeros : Int32) : Bytes
+  padded = Bytes.new(value.size + zeros)
+  value.copy_to(padded + zeros)
+  padded
+end
+
 # MGF1 with SHA-256 (RFC 8017 appendix B.2.1), written out here so the spec does
 # not take the module's own masking on trust.
 private def rsa_mgf1(seed : Bytes, length : Int32) : Bytes
@@ -455,6 +461,36 @@ describe Age::RSA do
       assert_equal "message".to_slice, plain[0, 7]
     end
 
+    it "accepts a private exponent with redundant leading zero bytes" do
+      d = rsa_hex(RSA_D_768)
+      [1, 3, 17].each do |zeros|
+        message = Age::RSA.oaep_decrypt(
+          rsa_hex(RSA_N_768), rsa_zero_prefixed(d, zeros), rsa_hex(RSA_CIPHER_768), RSA_LABEL)
+        assert_equal RSA_MSG, message.hexstring
+      end
+    end
+
+    it "accepts a private exponent padded to the fixed modulus-width limb size" do
+      # The 528-bit top-clear modulus has a 68-byte limb width while its
+      # minimal private exponent is 66 bytes, so two leading zero bytes fit
+      # inside the fixed-width representation.
+      d = rsa_zero_prefixed(rsa_hex(RSA_D_TOP_CLEAR), 2)
+      message = Age::RSA.oaep_decrypt(
+        rsa_hex(RSA_N_TOP_CLEAR), d, rsa_hex(RSA_CIPHER_TOP_CLEAR), RSA_LABEL)
+      assert_equal 0, message.size
+    end
+
+    it "rejects a private exponent wider than the modulus width" do
+      d = rsa_hex(RSA_D_768)
+      wide = Bytes.new(d.size + 1)
+      wide[0] = 1_u8
+      d.copy_to(wide + 1)
+
+      assert_raises_message(Age::Error, "larger than its modulus") do
+        Age::RSA.oaep_decrypt(rsa_hex(RSA_N_768), wide, rsa_hex(RSA_CIPHER_768), RSA_LABEL)
+      end
+    end
+
     it "rejects a zero private exponent and an unusable modulus" do
       assert_raises_message(Age::Error, "private exponent is zero") do
         Age::RSA.oaep_decrypt(rsa_hex(RSA_N_768), Bytes.new(3), rsa_hex(RSA_CIPHER_768), RSA_LABEL)
@@ -514,6 +550,16 @@ describe Age::RSA do
         Age::RSA.oaep_decrypt(rsa_hex(RSA_N_1024), rsa_hex(RSA_D_1024), rsa_hex(RSA_C_1024), RSA_LABEL, crt1024).hexstring
       assert_equal RSA_MSG,
         Age::RSA.oaep_decrypt(rsa_hex(RSA_N_2048B), rsa_hex(RSA_D_2048B), rsa_hex(RSA_C_2048B), RSA_LABEL, crt2048).hexstring
+    end
+
+    it "accepts CRT parameters with redundant leading zero bytes" do
+      crt = Age::RSA::CrtParameters.new(
+        rsa_zero_prefixed(rsa_hex(RSA_P_1024), 5),
+        rsa_zero_prefixed(rsa_hex(RSA_Q_1024), 1),
+        rsa_zero_prefixed(rsa_hex(RSA_IQMP_1024), 3))
+      plaintext = Age::RSA.oaep_decrypt(
+        rsa_hex(RSA_N_1024), rsa_hex(RSA_D_1024), rsa_hex(RSA_C_1024), RSA_LABEL, crt)
+      assert_equal RSA_MSG, plaintext.hexstring
     end
 
     it "falls back to the plain exponentiation when the CRT set is inconsistent" do

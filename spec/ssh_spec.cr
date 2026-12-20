@@ -170,6 +170,18 @@ end
 
 RSA_MODULUS_BODY = Bytes.new(256) { |i| i.zero? ? 0xC1_u8 : ((i * 7 + 3) & 0xff).to_u8 }
 
+# A 1024-bit RSA key (e = 65537) from the same throwaway vector as
+# spec/rsa_spec.cr, so the identity decryption path can be tested
+# deterministically with a padded private exponent.
+SSH_RSA_N_1024 = "e89a3e41d4217f7d1c6d77dee4d0453b78fb5524c8de60995e9892020100ce60" \
+                 "6896a8a31a7af33484a9bfeb9aad6db8f8b7a863a41e4229cf14ba3c875142a3" \
+                 "8172d2f60294629768730c2fb29df2760de97a85907edfa6c93f7100c690529c" \
+                 "7c2d2893e353fbca80b2742b3a38bb6faa80b3c3f306b71a8908841b32ee06d9"
+SSH_RSA_D_1024 = "22e0b60322eedef200a83d7833b1332066d4b100b209fe4c210e199ea94dd8a4" \
+                 "462a8920e3e099c53f3b40e6f02b9f2f44442dc0bb243a6190869822695bfaf4" \
+                 "c64d5e0a1e2b5ae07d85793162b5866ff8928d4e06f659b53b249369285a5a95" \
+                 "efafaa70e0ce2597d2b8de9ac6c755366420c6e9526823e9ce1c8466ae295801"
+
 private def rsa_mpint(bytes : Bytes) : Bytes
   io = IO::Memory.new
   io.write_bytes(bytes.size.to_u32, IO::ByteFormat::BigEndian)
@@ -232,15 +244,15 @@ private def ed25519_private_section(
   io.to_slice
 end
 
-private def rsa_private_section(modulus : Bytes, exponent : Bytes) : Bytes
+private def rsa_private_section(modulus : Bytes, exponent : Bytes, private_exponent : Bytes? = nil) : Bytes
   io = IO::Memory.new
   io.write_bytes(7_u32, IO::ByteFormat::BigEndian)
   io.write_bytes(7_u32, IO::ByteFormat::BigEndian)
   put_ssh_string(io, "ssh-rsa".to_slice)
   put_ssh_string(io, modulus)
   put_ssh_string(io, exponent)
+  put_ssh_string(io, private_exponent || Bytes.new(4, 1_u8))
   3.times { put_ssh_string(io, Bytes.new(4, 1_u8)) }
-  put_ssh_string(io, Bytes.new(4, 1_u8))
   put_ssh_string(io, "c".to_slice)
   io.write(padding_bytes(1))
   io.to_slice
@@ -704,6 +716,21 @@ describe Age::SSH do
       blob = rsa_private_section(zero_padded(RSA_MODULUS_BODY[0, 96], 1), Bytes[1, 0, 1])
       error = assert_raises(Age::Error) { Age::SSH::Identity.new(handmade_container(outer, blob)) }
       assert_match(/too small/, error.message.to_s)
+    end
+
+    it "decrypts with an ssh-rsa private exponent carrying redundant leading zeros" do
+      modulus = SSH_RSA_N_1024.hexbytes
+      outer = rsa_wire(Bytes[1, 0, 1], zero_padded(modulus, 1))
+      blob = rsa_private_section(
+        zero_padded(modulus, 1), Bytes[1, 0, 1], zero_padded(SSH_RSA_D_1024.hexbytes, 4))
+      identity = Age::SSH::Identity.new(handmade_container(outer, blob))
+
+      file_key = Bytes.new(16) { |i| (i + 1).to_u8 }
+      ciphertext = Age::RSA.oaep_encrypt(modulus, Bytes[1, 0, 1], file_key, Age::SSH::RSA_INFO)
+      tag = Age::SSH.tag(Age::SSH.canonical_rsa_wire(outer))
+      stanza = Age::Format::Stanza.new("ssh-rsa", [tag], ciphertext)
+
+      assert_equal file_key, identity.unwrap([stanza])
     end
   end
 
