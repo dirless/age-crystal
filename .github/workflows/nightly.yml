@@ -43,9 +43,15 @@ jobs:
           crystal: latest
       - run: shards install --frozen
       - name: Longer random decrypt corpus
-        # The default run in ci.yml already fuzzes 400 inputs; this is the
-        # long form, still reproducible because fuzz_spec.cr seeds its PRNG.
-        run: AGE_FUZZ_ITERATIONS=20000 crystal spec spec/fuzz_spec.cr
+        # The default run in ci.yml already fuzzes 400 inputs with the fixed
+        # regression seed; nightly picks a fresh timestamp seed and prints it,
+        # so a failure replays with AGE_FUZZ_SEED=<value>. Failing inputs are
+        # written under $RUNNER_TEMP/age-fuzz-repro.
+        run: |
+          seed=$(date +%s%N)
+          echo "Fuzz seed: $seed (replay with AGE_FUZZ_SEED=$seed)"
+          AGE_FUZZ_SEED="$seed" AGE_FUZZ_REPRO_DIR="$RUNNER_TEMP/age-fuzz-repro" \
+            AGE_FUZZ_ITERATIONS=20000 crystal spec spec/fuzz_spec.cr
 
   zeroize-ir:
     runs-on: ubuntu-latest

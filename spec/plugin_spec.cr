@@ -14,6 +14,9 @@ require "file_utils"
 # with `Age::Plugin::Reader`/`Framing` satisfied `age` v1.2.1 for both
 # `age -e -r age1...` and `age -d -i AGE-PLUGIN-...`, which exercises Go's
 # Stanza.Marshal and StanzaReader against this module in both directions.
+# The independent fixture under spec/support/age_plugin_fixture.sh replies with
+# literal wire bytes instead, so the client is also driven by bytes its own
+# encoder did not produce.
 private FIXTURE_DONE          = "-> done\n\n"
 private FIXTURE_ADD_RECIPIENT = "-> add-recipient age1plugin1xyz\n\n"
 private FIXTURE_FILE_KEY      = "-> wrap-file-key\nAAECAwQFBgcICQoLDA0ODw\n"
@@ -22,13 +25,15 @@ private FIXTURE_BODY_49       = "-> x\n#{"A" * 64}\nAA\n"
 
 private FILE_KEY = Bytes.new(Age::FILE_KEY_SIZE, &.to_u8)
 
-private SH = Process.find_executable("sh")
+private SH             = Process.find_executable("sh")
+private PLUGIN_FIXTURE = File.join(__DIR__, "support", "age_plugin_fixture.sh")
 
-# Writes a stub plugin into `dir`. The script emits `reply` on stdout, then
-# reads its stdin to EOF into a capture file, then exits with `exit_code`. That
-# ordering matters: the plugin must consume everything the client writes (the
-# `ok` acknowledgements) without waiting for EOF before replying, or the two
-# processes would deadlock.
+# Writes a stub plugin into `dir`. The script emits `reply` on stdout, closes
+# stdout so a truncated reply reaches the client as EOF rather than hanging,
+# then reads its stdin to EOF into a capture file, then exits with `exit_code`.
+# That ordering matters: the plugin must consume everything the client writes
+# (the `ok` acknowledgements) without waiting for EOF before replying, or the
+# two processes would deadlock.
 private def write_stub(
   dir : String,
   name : String,
@@ -46,6 +51,7 @@ private def write_stub(
     : > '#{capture_path}'
     #{stderr_first}
     cat '#{reply_path}'
+    exec 1>&-
     cat > '#{capture_path}'
     echo '#{stderr_text}' >&2
     exit #{exit_code}
@@ -266,6 +272,23 @@ describe Age::Plugin do
     it "rejects a header line larger than the line cap" do
       assert_raises(Age::Error) do
         decode_one("-> #{"a" * (Age::Plugin::MAX_LINE + 1)}\n\n")
+      end
+    end
+
+    it "decodes a multi-line body delivered one byte at a time" do
+      body = Bytes.new(100, 9_u8)
+      bytes = Age::Plugin::Framing.encode("x", ["abc"], body).to_slice
+      message = Age::Plugin::Reader.new(TrickleMessageIO.new(bytes, 1)).read_message
+      assert_equal "x", message.type
+      assert_equal ["abc"], message.args
+      assert_equal body, message.body
+    end
+
+    it "reports a truncated one-byte-at-a-time message as Age::Error" do
+      bytes = Age::Plugin::Framing.encode("x", body: Bytes.new(100, 9_u8)).to_slice
+      truncated = bytes[0, bytes.size - 3]
+      assert_raises(Age::Error) do
+        Age::Plugin::Reader.new(TrickleMessageIO.new(truncated, 1)).read_message
       end
     end
 
@@ -604,6 +627,36 @@ describe Age::Plugin do
       end
     end
 
+    it "raises Age::Error on hostile complete replies without hanging" do
+      skip_cli "sh not installed" unless SH
+      with_stub_dir do |dir|
+        sequences = {
+          "empty"             => Bytes.empty,
+          "truncated header"  => "-> recipient-stanza 0 X25519".to_slice,
+          "truncated body"    => "-> recipient-stanza 0 X25519 abc\nAA".to_slice,
+          "done only"         => FIXTURE_DONE.to_slice,
+          "interaction"       => "-> request-secret\n\n".to_slice,
+          "error"             => "-> error\nYm9vbQ\n".to_slice,
+          "bad index"         => "-> recipient-stanza 2 X25519 abc\n\n".to_slice,
+          "stanza then error" => "-> recipient-stanza 0 X25519 abc\nAAECAwQFBgcICQoLDA0ODw\n-> error\nYm9vbQ\n".to_slice,
+          "stanza after done" => (FIXTURE_DONE + "-> recipient-stanza 0 X25519 abc\nAAECAwQFBgcICQoLDA0ODw\n\n").to_slice,
+          "malformed framing" => "not a message\n".to_slice,
+        }
+        sequences.each do |name, reply_bytes|
+          script, _ = write_stub(dir, "hostile-#{name.gsub(/\W/, "_")}", reply_bytes)
+          recipient = Age::Plugin::Recipient.new([script], "age1plugin1test")
+          begin
+            within_timeout { recipient.wrap(FILE_KEY) }
+            flunk "#{name}: accepted a hostile plugin reply"
+          rescue ex : Age::Error
+            assert clean?(ex.message.to_s), "#{name}: #{ex.message}"
+          rescue ex : Exception
+            flunk "#{name}: leaked #{ex.class}: #{ex.message}"
+          end
+        end
+      end
+    end
+
     it "raises when the plugin binary does not exist" do
       recipient = Age::Plugin::Recipient.new(["/nonexistent/age-plugin-nope"], "age1plugin1test")
       assert_raises(Age::Error) { recipient.wrap(FILE_KEY) }
@@ -682,9 +735,73 @@ describe Age::Plugin do
       end
     end
 
+    it "raises Age::Error on hostile complete replies without hanging" do
+      skip_cli "sh not installed" unless SH
+      with_stub_dir do |dir|
+        sequences = {
+          "empty"               => Bytes.empty,
+          "truncated header"    => "-> file-key 0".to_slice,
+          "truncated body"      => "-> file-key 0\nAA".to_slice,
+          "file key then error" => "-> file-key 0\nAAECAwQFBgcICQoLDA0ODw\n-> error\nYm9vbQ\n".to_slice,
+          "file key then junk"  => "-> file-key 0\nAAECAwQFBgcICQoLDA0ODw\nnot a message\n".to_slice,
+          "interaction"         => "-> confirm\n\n".to_slice,
+          "error"               => "-> error\nYm9vbQ\n".to_slice,
+          "malformed framing"   => "not a message\n".to_slice,
+        }
+        sequences.each do |name, reply_bytes|
+          script, _ = write_stub(dir, "hostile-id-#{name.gsub(/\W/, "_")}", reply_bytes)
+          identity = Age::Plugin::Identity.new([script], "AGE-PLUGIN-TEST-1XYZ")
+          begin
+            within_timeout do
+              identity.unwrap([Age::Format::Stanza.new("X25519", ["abc"], Bytes.new(32, 1_u8))])
+            end
+            flunk "#{name}: accepted a hostile plugin reply"
+          rescue ex : Age::Error
+            assert clean?(ex.message.to_s), "#{name}: #{ex.message}"
+          rescue ex : Exception
+            flunk "#{name}: leaked #{ex.class}: #{ex.message}"
+          end
+        end
+      end
+    end
+
     it "has a no-match message naming the plugin" do
       identity = Age::Plugin::Identity.new("age-plugin-test", "AGE-PLUGIN-TEST-1XYZ")
       assert_equal "No matching plugin recipient found", identity.no_match_message
+    end
+  end
+
+  describe "independent fixture" do
+    it "wraps a file key from a literal plugin transcript" do
+      skip_cli "sh not installed" unless SH
+      sh = SH || raise "sh not installed"
+      with_stub_dir do |dir|
+        capture = File.join(dir, "capture")
+        recipient = Age::Plugin::Recipient.new([sh, PLUGIN_FIXTURE, capture], "age1plugin1test")
+        expected = Age::Format::Stanza.new("X25519", ["abc"], Bytes.new(16, &.to_u8))
+
+        assert_equal expected, recipient.wrap(FILE_KEY)
+        sent = File.read(capture)
+        assert sent.includes?("-> add-recipient age1plugin1test\n\n"), sent
+        assert sent.includes?("-> wrap-file-key\nAAECAwQFBgcICQoLDA0ODw\n"), sent
+        assert sent.includes?("-> done\n\n"), sent
+      end
+    end
+
+    it "unwraps a file key from a literal plugin transcript" do
+      skip_cli "sh not installed" unless SH
+      sh = SH || raise "sh not installed"
+      with_stub_dir do |dir|
+        capture = File.join(dir, "capture")
+        identity = Age::Plugin::Identity.new([sh, PLUGIN_FIXTURE, capture], "AGE-PLUGIN-TEST-1XYZ")
+        stanza = Age::Format::Stanza.new("X25519", ["abc"], Bytes.new(32, 1_u8))
+
+        assert_equal FILE_KEY, identity.unwrap([stanza])
+        sent = File.read(capture)
+        assert sent.includes?("-> add-identity AGE-PLUGIN-TEST-1XYZ\n\n"), sent
+        assert sent.includes?("-> recipient-stanza 0 X25519 abc\n"), sent
+        assert sent.includes?("-> done\n\n"), sent
+      end
     end
   end
 end
