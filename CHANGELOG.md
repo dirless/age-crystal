@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- RSA decryption with CRT parameters (ssh-rsa keys) could branch on the secret CRT
+  primes inside `Age::RSA.double_mod!`. LLVM turned the masked subtraction into a
+  conditional jump on the secret borrow, which is a possible timing side channel.
+  The mask is now kept opaque, as the other masked selects in the RSA code already
+  are. No practical timing attack has been demonstrated.
+- **v0.9.0 is affected** when built with Crystal 1.22.3 (LLVM 22.1.3). Its release
+  build of `double_mod!` has the same conditional jump on the secret borrow, and a
+  Valgrind probe that marks the CRT primes secret reports it. The constant-time
+  harness shipped with v0.9.0 marks only the private exponent, so it did not catch
+  this. Users of ssh-rsa keys should upgrade to the first release that includes
+  this fix.
+
 ## 0.9.0
 
 A full security review of the shard. Files written by earlier versions still

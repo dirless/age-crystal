@@ -427,6 +427,16 @@ module Age
       0_u32 &- (1_u32 &- nz)
     end
 
+    # Returns *mask* after a volatile store and load through a stack slot, so
+    # LLVM cannot see its value. Without this, a mask built from a secret
+    # borrow or carry can be turned into a branch that skips the masked select
+    # entirely, which memcheck reports as a conditional jump on secret data.
+    private def self.opaque_mask(mask : UInt32) : UInt32
+      slot = mask
+      Atomic::Ops.store(pointerof(slot), mask, :monotonic, true)
+      Atomic::Ops.load(pointerof(slot), :monotonic, true)
+    end
+
     # A Slice over the storage of a limb array, for the pointer-based mont_mul.
     private def self.limb_slice(a : Array(UInt32)) : Slice(UInt32)
       Slice.new(a.to_unsafe, a.size)
@@ -866,7 +876,7 @@ module Age
         i += 1
       end
       # Subtract unless there was no overflow and x < n.
-      mask = 0_u32 &- (carry | (1_u32 &- borrow.to_u32))
+      mask = opaque_mask(0_u32 &- (carry | (1_u32 &- borrow.to_u32)))
       borrow = 0_u64
       i = 0
       while i < len
