@@ -25,7 +25,7 @@ jobs:
       - run: crystal run lib/ameba/bin/ameba.cr
       - name: Type check with warnings as errors
         run: |
-          for entry in spec/*.cr spec/support/ct/*.cr bench/*.cr; do
+          for entry in spec/*.cr spec/support/ct/*.cr spec/support/differential/*.cr bench/*.cr; do
             crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings "$entry" -o /dev/null
           done
 
@@ -83,23 +83,13 @@ jobs:
   # that writes the legacy v1 p256tag stanza (age v1.3.x), and v1.4.0 does not.
   interop:
     runs-on: ubuntu-latest
-    env:
-      AGE_VERSION: v1.4.0
-      # Provenance and bump procedure (Sigsum proof check): AGENTS.md, "Pinned age release provenance".
-      AGE_SHA256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
         with:
           crystal: latest
       - name: Install age
-        run: |
-          asset="age-${AGE_VERSION}-linux-amd64.tar.gz"
-          curl -fsSL -o "$RUNNER_TEMP/$asset" "https://github.com/FiloSottile/age/releases/download/${AGE_VERSION}/${asset}"
-          echo "${AGE_SHA256}  $RUNNER_TEMP/$asset" | sha256sum -c -
-          mkdir "$RUNNER_TEMP/age-bin"
-          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/age-bin"
-          echo "$RUNNER_TEMP/age-bin/age" >> "$GITHUB_PATH"
+        run: bash .github/scripts/install-age.sh
       - name: Check tools
         run: |
           age --version
