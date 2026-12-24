@@ -53,36 +53,78 @@ module Age
     def self.detect(io : IO) : IO
       peeked = IO::Memory.new
       buffer = Bytes.new(BEGIN_MARKER.bytesize + 1)
+      marker = BEGIN_MARKER.to_slice
       whitespace = 0
-      matched = 0
-      started = false
 
       loop do
         read = io.read(buffer)
         break if read == 0
 
         peeked.write(buffer[0, read])
-        buffer[0, read].each do |byte|
-          unless started
-            if whitespace_byte?(byte)
-              whitespace += 1
-              return PrependIO.new(peeked.to_slice, io, peeked) if whitespace > MAX_WHITESPACE
-              next
-            end
-            started = true
-          end
-          return PrependIO.new(peeked.to_slice, io, peeked) if byte != BEGIN_MARKER.byte_at(matched)
-          matched += 1
-          return Reader.new(PrependIO.new(peeked.to_slice, io, peeked)) if matched == BEGIN_MARKER.bytesize
+        rest = peeked.to_slice[whitespace..]
+        while (size = whitespace_size(rest)) > 0
+          whitespace += size
+          rest = rest[size..]
         end
+        break if whitespace > MAX_WHITESPACE
+        # A read can end inside a multi-byte space, so wait for the rest of it.
+        next if rest.empty? || rest.size < space_width(rest[0])
+
+        count = Math.min(rest.size, marker.size)
+        break unless rest[0, count] == marker[0, count]
+        return Reader.new(PrependIO.new(peeked.to_slice, io, peeked)) if count == marker.size
       end
 
       PrependIO.new(peeked.to_slice, io, peeked)
     end
 
-    private def self.whitespace_byte?(byte : UInt8) : Bool
-      byte == 0x20_u8 || byte == 0x09_u8 || byte == 0x0a_u8 || byte == 0x0b_u8 ||
-        byte == 0x0c_u8 || byte == 0x0d_u8
+    # Whether *bytes* is empty or only whitespace, by the definition Go's
+    # `bytes.TrimSpace` uses: the Unicode White_Space characters in UTF-8.
+    # :nodoc:
+    def self.whitespace?(bytes : Bytes) : Bool
+      while (size = whitespace_size(bytes)) > 0
+        bytes = bytes[size..]
+      end
+      bytes.empty?
+    end
+
+    # Size of the whitespace character *bytes* starts with, or 0.
+    private def self.whitespace_size(bytes : Bytes) : Int32
+      return 0 if bytes.empty?
+      width = space_width(bytes[0])
+      return 0 if bytes.size < width
+
+      space = case width
+              when 1 then bytes[0] == 0x20_u8 || 0x09_u8 <= bytes[0] <= 0x0d_u8
+              when 2 then bytes[1] == 0x85_u8 || bytes[1] == 0xa0_u8
+              else        wide_space?(bytes)
+              end
+      space ? width : 0
+    end
+
+    # Bytes in a whitespace character with this first byte. No other first byte
+    # above ASCII starts one.
+    private def self.space_width(first : UInt8) : Int32
+      case first
+      when 0xc2_u8                   then 2
+      when 0xe1_u8, 0xe2_u8, 0xe3_u8 then 3
+      else                                1
+      end
+    end
+
+    # U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000.
+    private def self.wide_space?(bytes : Bytes) : Bool
+      last = bytes[2]
+      case {bytes[0], bytes[1]}
+      when {0xe1_u8, 0x9a_u8}, {0xe3_u8, 0x80_u8}
+        last == 0x80_u8
+      when {0xe2_u8, 0x80_u8}
+        0x80_u8 <= last <= 0x8a_u8 || last == 0xa8_u8 || last == 0xa9_u8 || last == 0xaf_u8
+      when {0xe2_u8, 0x81_u8}
+        last == 0x9f_u8
+      else
+        false
+      end
     end
 
     # Wraps an output stream so that everything written to it is armored.
@@ -185,8 +227,9 @@ module Age
     # armor reader: the BEGIN and END lines must match the markers exactly (one
     # trailing `\r` allowed for CRLF), body lines are non-empty, at most 64
     # columns and strict canonical base64, and a line decoding to fewer than 48
-    # bytes must be followed directly by the END marker. Only whitespace is
-    # allowed before the BEGIN marker and after the END marker. Consecutive
+    # bytes must be followed directly by the END marker. Only whitespace
+    # (Unicode, as in Go) is allowed before the BEGIN marker and after the END
+    # marker. Consecutive
     # canonical body lines are decoded in one call, so a payload costs one
     # decoder call per 12 KiB of body instead of one per 48 decoded bytes, and
     # only one such group is held at a time, so memory stays bounded regardless
@@ -216,7 +259,7 @@ module Age
       @failure : Age::Error?
 
       @piece_start : Int32
-      @piece_terminated : Bool
+      @piece_canonical : Bool
 
       def initialize(@io : IO)
         @pending = Bytes.empty
@@ -230,7 +273,7 @@ module Age
         @eof = false
         @failure = nil
         @piece_start = 0
-        @piece_terminated = false
+        @piece_canonical = false
         expect_begin_marker
       end
 
@@ -280,7 +323,7 @@ module Age
           raw = @io.gets('\n', limit: LEADING_LINE_LIMIT, chomp: true)
           raise Age::Error.new("Invalid age armor: unexpected EOF") if raw.nil?
 
-          if raw.to_slice.all? { |byte| whitespace_byte?(byte) }
+          if Armor.whitespace?(raw.to_slice)
             whitespace += raw.bytesize + 1
             raise Age::Error.new("Invalid age armor: too much leading whitespace") if whitespace > MAX_WHITESPACE
             next
@@ -340,7 +383,7 @@ module Age
             next
           end
 
-          if canonical_line?(line)
+          if @piece_canonical
             run_start = @piece_start if run_len == 0
             run_len = @input_pos - run_start
             next
@@ -385,20 +428,17 @@ module Age
         queue_line(decoded, run_start, run_len)
       end
 
-      # A canonical body line is exactly 64 base64 characters with its newline
-      # still in the buffer. Anything else (a short final line, CRLF, padding)
-      # takes the per-line path.
+      # Whether the 64 columns at *pointer* are all base64 characters. Such a
+      # line with its newline still in the buffer is canonical and joins a run.
+      # Anything else (a short final line, CRLF, padding) takes the per-line path.
       #
       # All 64 columns are checked against the standard alphabet, because the
       # stdlib decoder the run goes to is lenient: it also takes the URL-safe
       # '-' and '_', and skips a CR between groups, all of which Go rejects.
       # The check accumulates instead of exiting early so it vectorises.
-      private def canonical_line?(line : Bytes) : Bool
-        return false unless @piece_terminated && line.size == LINE_WIDTH
-
+      private def canonical_line?(pointer : Pointer(UInt8)) : Bool
         # Counted in UInt8 lanes, and 64 columns cannot overflow one, so LLVM
         # turns the loop into a few vector compares.
-        pointer = line.to_unsafe
         valid = 0_u8
         index = 0
         while index < LINE_WIDTH
@@ -478,10 +518,8 @@ module Age
           total += read
         end
 
-        total.times do |offset|
-          unless whitespace_byte?(tail[offset])
-            raise Age::Error.new("Invalid age armor: trailing data after armored file")
-          end
+        unless Armor.whitespace?(tail[0, total])
+          raise Age::Error.new("Invalid age armor: trailing data after armored file")
         end
         raise Age::Error.new("Invalid age armor: too much trailing whitespace") if total == MAX_WHITESPACE
 
@@ -498,13 +536,16 @@ module Age
         pointer = @input.to_unsafe
         start = @input_pos
 
-        # One byte comparison recognises the common case, a line of exactly 64
-        # columns, without scanning its 64 bytes. The newline at offset 64 is
-        # consumed with it (the CR of a CRLF line sits between them, which
-        # keeps this path from firing on such a line).
-        if start + LINE_WIDTH + 1 <= @input_len && pointer[start + LINE_WIDTH] == 0x0a_u8
-          @piece_start = start
-          @piece_terminated = true
+        @piece_start = start
+
+        # The common case, a canonical line of exactly 64 columns, needs no
+        # scan for its newline. A newline at offset 64 is not enough to
+        # recognise it: a shorter line followed by blank lines has one there
+        # too, so the columns have to be checked before the piece is taken.
+        @piece_canonical = start + LINE_WIDTH + 1 <= @input_len &&
+                           pointer[start + LINE_WIDTH] == 0x0a_u8 &&
+                           canonical_line?(pointer + start)
+        if @piece_canonical
           @input_pos = start + LINE_WIDTH + 1
           return @input[start, LINE_WIDTH]
         end
@@ -516,16 +557,13 @@ module Age
           index += 1
         end
 
-        @piece_start = start
         if index < limit
-          @piece_terminated = true
           piece = @input[start, index - start]
           @input_pos = index + 1
           return piece
         end
 
         if limit - start == MAX_PIECE
-          @piece_terminated = false
           @input_pos = limit
           return @input[start, MAX_PIECE]
         end
@@ -533,7 +571,6 @@ module Age
         return unless @eof
 
         # End of input: the unterminated remainder is the last piece.
-        @piece_terminated = false
         @input_pos = @input_len
         @input[start, @input_len - start]
       end
@@ -562,11 +599,6 @@ module Age
       # both Go and this reader accept.
       private def chomp_cr(line : Bytes) : Bytes
         line.size > 0 && line[-1] == 0x0d_u8 ? line[0, line.size - 1] : line
-      end
-
-      private def whitespace_byte?(byte : UInt8) : Bool
-        byte == 0x20_u8 || byte == 0x09_u8 || byte == 0x0a_u8 || byte == 0x0b_u8 ||
-          byte == 0x0c_u8 || byte == 0x0d_u8
       end
 
       # Wrapping subtraction turns each range test into one comparison, and `|`

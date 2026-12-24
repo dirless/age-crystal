@@ -319,7 +319,8 @@ module AgeDiff
     end
 
     private def wrap_armor(rng, kind, text) : String
-      space = [" ", "\n", "\t", "\r\n", "\v", "\f", "\u0085", "\u00a0"].sample(rng)
+      space = [" ", "\n", "\t", "\r\n", "\v", "\f", "\u0085", "\u00a0", "\u2003", "\u3000",
+               "\u2028\n", "\u00a0\n", "\u200b", "\xC2", "\xE2\x80"].sample(rng)
       # Around the 1024-byte whitespace cap, and anywhere inside it.
       count = rng.rand(2) == 0 ? rng.rand(200) : [511, 512, 1022, 1023, 1024, 1025, 2000].sample(rng)
       case kind

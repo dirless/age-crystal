@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Valid armored files followed by several newlines (as few as 7) were refused, usually
+  with "invalid base64 in body". This affects 0.8.0 to 0.9.1.
+- Unicode whitespace, such as a no-break space, is accepted before and after the armor
+  block, as Go `age` accepts it.
+- A nightly differential fuzzer compares this shard with the Go `age` CLI.
+
 ## 0.9.1
 
 Upgrade if you decrypt with ssh-rsa keys. The release also makes key and header

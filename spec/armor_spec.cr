@@ -410,6 +410,45 @@ describe Age::Armor do
       end
     end
 
+    it "accepts any run of trailing newlines under the whitespace cap" do
+      # A newline 64 bytes past the start of a short last line or of the END
+      # marker once made the reader take several lines as one.
+      [1, 30, 47, 48, 49, 60, 200].each do |size|
+        data = Bytes.new(size, 7_u8)
+        armored = String.new(Age::Armor.encode(data)).chomp
+        {"\n", "\r\n"}.each do |newline|
+          (0..1023 // newline.bytesize).each do |count|
+            text = armored + newline * count
+            assert_equal data.hexstring, armor_decode(text).hexstring, "#{size} bytes, #{count} x #{newline.inspect}"
+          end
+        end
+      end
+    end
+
+    it "treats Unicode whitespace around the block like Go" do
+      data = "spaces".to_slice
+      armored = String.new(Age::Armor.encode(data))
+      points = [0x85, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000] + (0x2000..0x200a).to_a
+      points.each do |point|
+        space = point.chr.to_s
+        text = "#{space}\n#{armored}#{space}"
+        {1, 2, 3, 34, 4096}.each do |step|
+          assert_equal data.hexstring, armor_decode_trickled(text, step).hexstring, "U+#{point.to_s(16)}, step #{step}"
+          opened = Age::Armor.detect(TrickleIO.new(text.to_slice, step))
+          assert opened.is_a?(Age::Armor::Reader), "U+#{point.to_s(16)} not detected"
+        end
+      end
+    end
+
+    it "rejects characters that only resemble whitespace around the block" do
+      armored = String.new(Age::Armor.encode("spaces".to_slice))
+      ["\u200b", "\u2060", "\ufeff", "\u180e", "\u0084", "\xC2", "\xE2\x80", "\xA0"].each do |text|
+        assert_raises(Age::Error) { armor_decode(armored + text) }
+        assert_raises(Age::Error) { armor_decode("#{text}\n#{armored}") }
+        refute Age::Armor.detect(IO::Memory.new("#{text}\n#{armored}")).is_a?(Age::Armor::Reader)
+      end
+    end
+
     it "rejects trailing data that splits across reads" do
       armored = String.new(Age::Armor.encode("split".to_slice)) + "GARBAGE\n"
       {1, 2, 33, 65}.each do |step|
