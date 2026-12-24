@@ -264,7 +264,10 @@ module Age
         # The message length is public: the caller sees the returned message
         # length. Declassify the separator position before the bounds check and
         # slice so only documented outcomes stop being tracked by memcheck.
-        start = declassified_int32(index + 1)
+        # `index` is secret, so a checked `+ 1` would branch on its overflow
+        # flag before the declassify below. The wrap cannot happen: a valid
+        # block has its separator at an index in HASH_LEN...db.size.
+        start = declassified_int32(index &+ 1)
         # A copy, because `db` is wiped below and the caller keeps the message.
         db[start, db.size - start].dup
       ensure
