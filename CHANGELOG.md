@@ -1,20 +1,44 @@
 # Changelog
 
-## Unreleased
+## 0.9.1
+
+Upgrade if you decrypt with ssh-rsa keys. The release also makes key and header
+parsing stricter. Files written by earlier versions still decrypt.
 
 ### Security
 
 - RSA decryption with CRT parameters (ssh-rsa keys) could branch on the secret CRT
-  primes inside `Age::RSA.double_mod!`. LLVM turned the masked subtraction into a
-  conditional jump on the secret borrow, which is a possible timing side channel.
-  The mask is now kept opaque, as the other masked selects in the RSA code already
-  are. No practical timing attack has been demonstrated.
-- **v0.9.0 is affected** when built with Crystal 1.22.3 (LLVM 22.1.3). Its release
-  build of `double_mod!` has the same conditional jump on the secret borrow, and a
-  Valgrind probe that marks the CRT primes secret reports it. The constant-time
-  harness shipped with v0.9.0 marks only the private exponent, so it did not catch
-  this. Users of ssh-rsa keys should upgrade to the first release that includes
-  this fix.
+  primes. The compiler turned a masked subtraction in the Montgomery setup into a
+  conditional jump, which is a possible timing side channel. **0.9.0 is affected**:
+  its code, built with Crystal 1.22.3, has the same jump. No practical attack has been
+  demonstrated.
+- Parsing the RSA private exponent and CRT parameters skipped leading zero bytes with
+  an early exit, so its timing depended on secret values. They are now read into
+  fixed-width buffers.
+- An allocation failure while deriving HKDF or payload keys could leave a derived key
+  in memory without wiping it.
+- `Age::Format.parse_header` and `Age::Format.split` enforce the 1 MiB header limit that
+  streaming decryption already had.
+- X25519 and post-quantum key strings are refused when they are longer than their type
+  allows, before they are decoded. Text quoted from them in key prefix errors is
+  sanitised and capped.
+
+### Stricter parsing
+
+- `AGE-SECRET-KEY-TAG-1...` and `AGE-SECRET-KEY-TAGPQ-1...` identities must be upper
+  case.
+- `Age::Format.write_header` raises `Age::Error` for a header its own parser would
+  refuse: no stanzas, too many stanzas or arguments, or more than 1 MiB. `Age.encrypt`
+  already refused these.
+
+### Other changes
+
+- RSA keys whose two primes differ in size by more than the CRT code now allows decrypt
+  with the plain private exponent, which is slower but gives the same result.
+- Releases attach a source archive with a SHA-256 checksum and a build provenance
+  attestation. See "Verifying releases" in the README.
+- The constant-time harness covers the CRT primes and the full OAEP decryption, and
+  fuzzing covers more RSA and plugin code with replayable failures.
 
 ## 0.9.0
 
