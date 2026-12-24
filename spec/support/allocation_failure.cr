@@ -135,10 +135,22 @@ module AllocationFailure
 end
 
 module GC
+  # Crystal 1.20 has no `GC.oom`, so fall back to the same print-and-exit it
+  # performs on newer versions. Like `GC.oom`, this must not allocate: raising
+  # would allocate the exception through this overridden malloc.
+  private def self.allocation_failed(size : LibC::SizeT) : NoReturn
+    {% if GC.class.has_method?(:oom) %}
+      oom(size)
+    {% else %}
+      Crystal::System.print_error "Out of memory: failed to allocate %llu bytes\n", size
+      LibC.exit(1)
+    {% end %}
+  end
+
   def self.malloc(size : LibC::SizeT) : Void*
     AllocationFailure.before_allocate(size, false)
     pointer = LibGC.malloc(size)
-    oom(size) if pointer.null? && size != 0
+    allocation_failed(size) if pointer.null? && size != 0
     AllocationFailure.record(pointer, size, false)
     pointer
   end
@@ -146,7 +158,7 @@ module GC
   def self.malloc_atomic(size : LibC::SizeT) : Void*
     AllocationFailure.before_allocate(size, true)
     pointer = LibGC.malloc_atomic(size)
-    oom(size) if pointer.null? && size != 0
+    allocation_failed(size) if pointer.null? && size != 0
     AllocationFailure.record(pointer, size, true)
     pointer
   end

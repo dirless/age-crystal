@@ -32,6 +32,7 @@ jobs:
   spec:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         # 1.20.0 is the floor shard.yml declares, so it runs here too; latest
         # and nightly catch what is coming.
