@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.2
 
 - Valid armored files followed by several newlines (as few as 7) were refused, usually
   with "invalid base64 in body". This affects 0.8.0 to 0.9.1.

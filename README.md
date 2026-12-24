@@ -22,7 +22,7 @@ Add to your `shard.yml`:
 dependencies:
   age-crystal:
     github: dirless/age-crystal
-    version: ~> 0.9.1
+    version: ~> 0.9.2
 ```
 
 Run `shards install`.
